@@ -29,6 +29,7 @@ from . import (
     body_landmarks,
     dna_loader,
     mesh_builder,
+    mesh_fitter,
     riglogic_runtime,
     ue_conform_bridge,
     ui_panel,
@@ -626,6 +627,37 @@ class RIGLOGIC_OT_reset_controls(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class RIGLOGIC_OT_fit_dna_to_custom(bpy.types.Operator):
+    bl_idname = "riglogic.fit_dna_to_custom"
+    bl_label = "Create Adjusted DNA Mesh (Left)"
+    bl_description = "Duplicate source DNA Body (+ adjusted DNA Head if Body Only) on the LEFT of MHC, warped to match CustomMesh"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        props = context.scene.riglogic_props
+        mesh_obj = context.view_layer.objects.active
+        if mesh_obj is None or mesh_obj.type != "MESH":
+            self.report({"ERROR"}, "Select a Custom Mesh object first.")
+            return {"CANCELLED"}
+        try:
+            res = mesh_fitter.fit_dna_to_custom_mesh(
+                context,
+                mesh_obj,
+                body_only=props.custom_mesh_body_only,
+                gap=0.35,
+            )
+            props.ue_conform_last_status = f"Fitted: {res['collection']} (err {res['rbf_max_landmark_err_m']*1000:.2f} mm)"
+        except Exception as exc:
+            props.ue_conform_last_status = f"Fit err: {exc}"
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        self.report(
+            {"INFO"},
+            f"Created {res['collection']} ({res['fitted_body_verts']} body verts, {res['fitted_head_meshes']} head meshes)",
+        )
+        return {"FINISHED"}
+
+
 class RIGLOGIC_OT_ue_conform_match(bpy.types.Operator):
     bl_idname = "riglogic.ue_conform_match"
     bl_label = "Match Selected Mesh to MetaHuman (UE 5.9)"
@@ -713,6 +745,7 @@ CLASSES = (
     RIGLOGIC_OT_unload_session,
     RIGLOGIC_OT_evaluate,
     RIGLOGIC_OT_reset_controls,
+    RIGLOGIC_OT_fit_dna_to_custom,
     RIGLOGIC_OT_ue_conform_match,
 ) + ui_panel.CLASSES
 

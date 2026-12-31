@@ -76,6 +76,9 @@ class RIGLOGIC_PT_mhc_workspace(bpy.types.Panel):
         if lm_count > 0:
             cm_box.label(text=f"Landmarks: {lm_count} active (orange=UE pinned)", icon="DOT")
 
+        fit_row = cm_box.row()
+        fit_row.enabled = target_ok
+        fit_row.operator("riglogic.fit_dna_to_custom", text="Create Adjusted DNA Mesh (Left)", icon="MOD_MESHDEFORM")
         match_row = cm_box.row()
         match_row.enabled = target_ok
         match_row.operator("riglogic.ue_conform_match", text="Match Against MetaHuman (UE)", icon="MOD_SHRINKWRAP")
