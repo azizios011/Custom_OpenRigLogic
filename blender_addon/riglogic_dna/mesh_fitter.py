@@ -344,7 +344,7 @@ def _surface_volume_fit(
 
     w_neck = np.clip((max_z - 0.015 * body_h - pts_w[:, 2]) / (0.045 * body_h), 0.0, 1.0)
     w_sole = np.clip((pts_w[:, 2] - (min_z + 0.008 * body_h)) / (0.020 * body_h), 0.25, 1.0)
-    w_hand = np.where(np.abs(pts_w[:, 0]) > 0.88 * max_x_abs, 0.35, 1.0)
+    w_hand = 1.0 - 0.85 * np.clip((np.abs(pts_w[:, 0]) - 0.76 * max_x_abs) / (0.18 * max_x_abs), 0.0, 1.0)
     mask = w_neck * w_sole * w_hand
 
     u, v, deg = _build_edge_arrays(me)
@@ -430,6 +430,64 @@ def _slice_envelope_points(pts: np.ndarray, z_fracs: tuple[float, ...], z_min: f
     return np.array(out, dtype=np.float64)
 
 
+def _drape_head_cape_to_body(head_obj: bpy.types.Object, fit_body_mesh: bpy.types.Object, neck_cut_z: float) -> int:
+    """Gently drape ONLY the lower chest/shoulder cape of head_lod0_mesh onto FitBody (no spikes!)."""
+    me = head_obj.data
+    n = len(me.vertices)
+    if n == 0:
+        return 0
+    mw = np.array(head_obj.matrix_world, dtype=np.float64)
+    mw_inv = np.linalg.inv(mw)
+    rot_w = mw[:3, :3]
+
+    flat = np.empty(n * 3, dtype=np.float64)
+    me.vertices.foreach_get("co", flat)
+    orig_local = flat.reshape((n, 3))
+    pts_w = orig_local @ rot_w.T + mw[:3, 3]
+
+    # Build BVHTree of FitBody in world space
+    fb_pts = _mesh_world_verts(fit_body_mesh)
+    fb_polys = [tuple(p.vertices) for p in fit_body_mesh.data.polygons]
+    fb_bvh = BVHTree.FromPolygons(fb_pts.tolist(), fb_polys)
+
+    # Mask: 1.0 well below neck_01 (shoulder/chest cape), smoothly fading to 0.0 at neck_01 + 0.02 m
+    fade_top = neck_cut_z + 0.02
+    fade_bot = neck_cut_z - 0.06
+    cape_w = np.clip((fade_top - pts_w[:, 2]) / max(fade_top - fade_bot, 1e-4), 0.0, 1.0)
+    cape_indices = np.nonzero(cape_w > 1e-3)[0]
+    if len(cape_indices) == 0:
+        return 0
+
+    new_pts_w = pts_w.copy()
+    max_snap = 0.08
+    for idx in cape_indices:
+        p = Vector((float(pts_w[idx, 0]), float(pts_w[idx, 1]), float(pts_w[idx, 2])))
+        loc, hit_nrm, _fidx, dist = fb_bvh.find_nearest(p, max_snap)
+        if loc is not None:
+            # Keep cape just 1.5 mm outside FitBody surface so there is zero Z-fighting
+            target = loc + hit_nrm * 0.0015
+            w = float(cape_w[idx])
+            new_pts_w[idx, 0] = pts_w[idx, 0] + w * (target.x - pts_w[idx, 0])
+            new_pts_w[idx, 1] = pts_w[idx, 1] + w * (target.y - pts_w[idx, 1])
+            new_pts_w[idx, 2] = pts_w[idx, 2] + w * (target.z - pts_w[idx, 2])
+
+    u, v, deg = _build_edge_arrays(me)
+    new_pts_w = _taubin_smooth_inplace(new_pts_w, u, v, deg, cape_w, iterations=4)
+    delta_w = new_pts_w - pts_w
+    new_local = new_pts_w @ mw_inv[:3, :3].T + mw_inv[:3, 3]
+    me.vertices.foreach_set("co", new_local.astype(np.float32).ravel())
+
+    if me.shape_keys is not None and len(me.shape_keys.key_blocks) > 0:
+        delta_l = delta_w @ mw_inv[:3, :3].T
+        for kb in me.shape_keys.key_blocks:
+            sk_flat = np.empty(n * 3, dtype=np.float64)
+            kb.data.foreach_get("co", sk_flat)
+            kb.data.foreach_set("co", (sk_flat.reshape((n, 3)) + delta_l).astype(np.float32).ravel())
+
+    me.update()
+    return int(len(cape_indices))
+
+
 def _fit_dna_head_non_destructive(
     context,
     fit_head_arm: bpy.types.Object | None,
@@ -438,86 +496,88 @@ def _fit_dna_head_non_destructive(
     tgt_neck_z: float,
     fit_body_mesh: bpy.types.Object,
 ) -> dict[str, Any]:
-    """Smooth low-frequency envelope RBF for DNA Head + neck-ring lock + spherical eyeballs."""
+    """Uniformly scale & seat DNA Head (all 9 meshes + bones + shape keys) on FitBody's neck cylinder.
+
+    Avoids non-uniform shoulder-cape RBF spikes and preserves spherical eyeballs and facial proportions.
+    """
     head_main = max(fit_head_meshes, key=lambda o: len(o.data.vertices))
     h_pts = _mesh_world_verts(head_main)
     fb_pts = _mesh_world_verts(fit_body_mesh)
 
-    # Isolate head zone non-destructively at neck_base.z (small overlap margin for neck seam)
-    overlap = 0.03
-    tgt_head_pts = target_pts_canonical[target_pts_canonical[:, 2] >= tgt_neck_z - overlap]
-    if len(tgt_head_pts) < 30:
-        return {"skipped": True, "reason": "insufficient head vertices above neck plane"}
+    # Exact anatomical neck_01 pivot from MetaHuman head armature (ignores chest/shoulder cape)
+    src_neck_pos = None
+    if fit_head_arm is not None and "neck_01" in fit_head_arm.data.bones:
+        nb = fit_head_arm.data.bones["neck_01"]
+        src_neck_pos = fit_head_arm.matrix_world @ nb.head_local
+    if src_neck_pos is None:
+        src_neck_pos = Vector((float(np.median(h_pts[:, 0])), float(np.median(h_pts[:, 1])), float(fb_pts[:, 2].max()) - 0.08))
 
-    # Source head bounds (focus on actual face/cranium region above neck seam)
-    fb_top_z = float(fb_pts[:, 2].max())
-    src_h_min_z = float(h_pts[:, 2].min())
     src_h_max_z = float(h_pts[:, 2].max())
-    tgt_h_min_z = float(tgt_head_pts[:, 2].min())
-    tgt_h_max_z = float(tgt_head_pts[:, 2].max())
+    src_skull_h = max(src_h_max_z - src_neck_pos.z, 0.16)
 
-    # 1. Source neck ring points matched directly to FitBody's top neck boundary ring (watertight!)
-    src_neck_band = h_pts[h_pts[:, 2] <= src_h_min_z + 0.04 * (src_h_max_z - src_h_min_z)]
-    fb_neck_band = fb_pts[fb_pts[:, 2] >= fb_top_z - 0.025]
-    if len(src_neck_band) < 8 or len(fb_neck_band) < 8:
-        src_neck_band = h_pts
-        fb_neck_band = fb_pts
+    # Central skull filter on target (excludes wide Hulk traps/shoulders!)
+    tgt_cx = float(np.median(target_pts_canonical[:, 0]))
+    tgt_head_zone = target_pts_canonical[
+        (target_pts_canonical[:, 2] >= tgt_neck_z - 0.01)
+        & (np.abs(target_pts_canonical[:, 0] - tgt_cx) <= 0.18)
+    ]
+    if len(tgt_head_zone) < 25:
+        tgt_head_zone = target_pts_canonical[target_pts_canonical[:, 2] >= tgt_neck_z - 0.02]
 
-    src_env = []
-    dst_env = []
+    tgt_crown_z = float(np.percentile(tgt_head_zone[:, 2], 99.5)) if len(tgt_head_zone) >= 10 else src_h_max_z
+    tgt_skull_h = max(tgt_crown_z - tgt_neck_z, 0.16)
+    h_ratio = tgt_skull_h / src_skull_h
 
-    def _add_ring_pairs(src_r: np.ndarray, dst_r: np.ndarray):
-        sx_hi, sx_lo = float(np.percentile(src_r[:, 0], 95)), float(np.percentile(src_r[:, 0], 5))
-        sy_lo, sy_hi = float(np.percentile(src_r[:, 1], 5)), float(np.percentile(src_r[:, 1], 95))
-        sz = float(np.median(src_r[:, 2]))
-        scx, scy = 0.5 * (sx_hi + sx_lo), 0.5 * (sy_hi + sy_lo)
+    # Uniform scale keeps eyeballs perfectly spherical, lips/lids intact, and shape keys exact
+    scale_factor = float(np.clip(h_ratio, 0.78, 1.35))
 
-        dx_hi, dx_lo = float(np.percentile(dst_r[:, 0], 95)), float(np.percentile(dst_r[:, 0], 5))
-        dy_lo, dy_hi = float(np.percentile(dst_r[:, 1], 5)), float(np.percentile(dst_r[:, 1], 95))
-        dz = float(np.median(dst_r[:, 2]))
-        dcx, dcy = 0.5 * (dx_hi + dx_lo), 0.5 * (dy_hi + dy_lo)
+    # Seat strictly on FitBody's central neck cylinder (|x - cx| < 0.11 m excludes bulky Hulk traps!)
+    fb_cx = float(np.median(fb_pts[:, 0]))
+    fb_neck_pts = fb_pts[
+        (fb_pts[:, 2] >= tgt_neck_z - 0.04)
+        & (fb_pts[:, 2] <= tgt_neck_z + 0.05)
+        & (np.abs(fb_pts[:, 0] - fb_cx) <= 0.11)
+    ]
+    if len(fb_neck_pts) >= 8:
+        fit_neck_pos = Vector((
+            float(np.median(fb_neck_pts[:, 0])),
+            float(np.median(fb_neck_pts[:, 1])),
+            float(tgt_neck_z),
+        ))
+    else:
+        fit_neck_pos = Vector((fb_cx, float(src_neck_pos.y), float(tgt_neck_z)))
 
-        src_env.extend([[sx_hi, scy, sz], [sx_lo, scy, sz], [scx, sy_lo, sz], [scx, sy_hi, sz]])
-        dst_env.extend([[dx_hi, dcy, dz], [dx_lo, dcy, dz], [dcx, dy_lo, dz], [dcx, dy_hi, dz]])
-
-    # Neck seam lock (from DNA head bottom ring -> FitBody top neck ring)
-    _add_ring_pairs(src_neck_band, fb_neck_band)
-
-    # Low-frequency head envelope: jaw/chin (0.30), cheek/midface (0.52), brow/cranium (0.76), crown (1.0)
-    z_fracs = (0.30, 0.52, 0.76)
-    src_slice_pts = _slice_envelope_points(h_pts, z_fracs, max(src_h_min_z, fb_top_z - 0.14), src_h_max_z)
-    dst_slice_pts = _slice_envelope_points(tgt_head_pts, z_fracs, max(tgt_h_min_z, fb_top_z - 0.04), tgt_h_max_z)
-
-    src_all = np.vstack([np.array(src_env, dtype=np.float64), src_slice_pts])
-    dst_all = np.vstack([np.array(dst_env, dtype=np.float64), dst_slice_pts])
-
-    # Slightly higher regularization keeps facial proportions natural and avoids collapsing lids/lips
-    head_rbf = _BiharmonicRBF3D(src_all, dst_all, reg=2e-3)
-
+    # Clear inherited attach constraints so uniform transform & left placement stay exact
     if fit_head_arm is not None:
-        _warp_armature_bones(context, fit_head_arm, head_rbf)
         for pb in fit_head_arm.pose.bones:
             for c in [c for c in pb.constraints if c.name == "RL_AttachToBody"]:
                 pb.constraints.remove(c)
 
-    eye_scales: dict[str, float] = {}
-    shape_keys_updated = 0
-    for hm in fit_head_meshes:
-        low = hm.name.lower()
-        if "eyeleft" in low or "eyeright" in low:
-            eye_scales[hm.name] = round(_warp_eyeball_rigid_uniform(hm, head_rbf), 4)
-        else:
-            shape_keys_updated += _warp_mesh_vertices(hm, head_rbf, warp_shape_keys=("head_lod" in low))
+    # Apply one clean uniform similarity transform to head root (moves all 9 meshes, bones & shape keys coherently)
+    mat_adjust = (
+        Matrix.Translation(fit_neck_pos)
+        @ Matrix.Diagonal((scale_factor, scale_factor, scale_factor, 1.0))
+        @ Matrix.Translation(-src_neck_pos)
+    )
+    roots = [fit_head_arm] if fit_head_arm is not None else fit_head_meshes
+    for root in roots:
+        root.matrix_world = mat_adjust @ root.matrix_world
+    context.view_layer.update()
 
-    # Measure post-fit head neck seam gap vs FitBody top Z
+    # Gently drape ONLY the lower overlapping chest/shoulder cape onto FitBody (zero bat-wing spikes!)
+    cape_verts = _drape_head_cape_to_body(head_main, fit_body_mesh, fit_neck_pos.z)
+
     h_post = _mesh_world_verts(head_main)
+    sk_count = max(len(head_main.data.shape_keys.key_blocks) - 1, 0) if head_main.data.shape_keys else 0
     return {
         "skipped": False,
-        "envelope_pairs": int(len(src_all)),
-        "shape_keys_updated": int(shape_keys_updated),
-        "eye_scales": eye_scales,
+        "mode": "uniform_similarity_plus_cape_drape",
+        "scale_factor": round(scale_factor, 4),
+        "cape_verts_draped": cape_verts,
+        "shape_keys_preserved": sk_count,
+        "skull_h_m": round(float(h_post[:, 2].max() - fit_neck_pos.z), 3),
         "head_z_range": [round(float(h_post[:, 2].min()), 3), round(float(h_post[:, 2].max()), 3)],
-        "fit_body_top_z": round(fb_top_z, 3),
+        "fit_neck_z": round(float(fit_neck_pos.z), 3),
     }
 
 
