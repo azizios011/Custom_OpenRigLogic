@@ -1,14 +1,14 @@
-"""Blender 5.3 add-on for MetaHuman Head + Body DNA import & RigLogic evaluation."""
+"""Blender 5.3 add-on: MHC Creator workspace, DNA import, RigLogic, UE 5.9 headless conform."""
 
 from __future__ import annotations
 
 bl_info = {
-    "name": "RigLogic DNA Importer & Evaluator",
+    "name": "MHC Creator (RigLogic & DNA)",
     "author": "Custom_OpenRigLogic",
-    "version": (0, 2, 0),
+    "version": (0, 3, 0),
     "blender": (5, 3, 0),
-    "location": "View3D > Sidebar (N) > RigLogic",
-    "description": "Read-only MetaHuman Head & Body DNA importer (UE 5.9) and live RigLogic evaluator",
+    "location": "View3D > Sidebar (N) > RigLogic | Workspace: MHC Creator",
+    "description": "MHC Creator workspace, read-only Head/Body DNA importer (UE 5.9), live RigLogic, and headless UE 5.9 conform bridge",
     "category": "Import-Export",
 }
 
@@ -24,7 +24,7 @@ from bpy.props import (
     StringProperty,
 )
 
-from . import dna_loader, mesh_builder, riglogic_runtime, ui_panel
+from . import dna_loader, mesh_builder, riglogic_runtime, ue_conform_bridge, ui_panel, workspace_setup
 
 _SUPPRESS_CALLBACK = False
 
@@ -149,6 +149,12 @@ class RL_ControlItem(bpy.types.PropertyGroup):
 
 
 class RL_SceneProps(bpy.types.PropertyGroup):
+    show_importer_when_nonempty: BoolProperty(
+        name="Show DNA Importer",
+        default=False,
+        description="In MHC Creator workspace, DNA Importer auto-shows when empty; toggle to reopen when objects exist",
+    )
+
     head_dna_path: StringProperty(name="Head DNA", subtype="FILE_PATH", description="Read-only path to head.dna")
     body_dna_path: StringProperty(name="Body DNA", subtype="FILE_PATH", description="Read-only path to body.dna")
     head_lod: IntProperty(name="Head LOD", default=0, min=0, max=15)
@@ -212,6 +218,64 @@ class RL_SceneProps(bpy.types.PropertyGroup):
     control_page: IntProperty(name="Page", default=0, min=0)
     control_page_size: IntProperty(name="Page Size", default=24, min=1, max=200)
     controls: CollectionProperty(type=RL_ControlItem)
+
+    ue_cmd_exe: StringProperty(
+        name="UnrealEditor-Cmd.exe",
+        subtype="FILE_PATH",
+        default=ue_conform_bridge.DEFAULT_UE_CMD,
+    )
+    ue_uproject: StringProperty(
+        name="UE 5.9 Project",
+        subtype="FILE_PATH",
+        default=ue_conform_bridge.DEFAULT_UPROJECT,
+    )
+    ue_conform_output_dir: StringProperty(
+        name="Output Root Folder",
+        subtype="DIR_PATH",
+        default=os.path.join(os.path.dirname(ue_conform_bridge.DEFAULT_UPROJECT), "Saved", "RLBridgeExports"),
+    )
+    ue_conform_name: StringProperty(name="Character Name", default="MatchedMH")
+    ue_conform_mode: EnumProperty(
+        name="Conform Mode",
+        items=[
+            ("BODY_ONLY", "Body Only", "Conform body topology without portrait landmark tracking"),
+            ("COMBINED", "Combined", "Render front portrait PNG and conform combined body + face"),
+        ],
+        default="BODY_ONLY",
+    )
+    ue_conform_keep_asset: BoolProperty(
+        name="Keep UE Character Asset",
+        default=False,
+        description="If off, temporary assets under /Game/_RLBridgeTmp/ are deleted after export",
+    )
+    ue_conform_auto_import: BoolProperty(
+        name="Auto-Import Exported DNA",
+        default=True,
+    )
+    ue_conform_last_status: StringProperty(default="")
+
+
+class RIGLOGIC_OT_open_mhc_workspace(bpy.types.Operator):
+    bl_idname = "riglogic.open_mhc_workspace"
+    bl_label = "Open MHC Creator Workspace"
+    bl_description = "Create or switch to the MHC Creator workspace with MetaHuman viewport settings"
+
+    def execute(self, context):
+        ws, tuned = workspace_setup.open_or_create_mhc_workspace(context)
+        self.report({"INFO"}, f"Workspace '{ws.name}' ready ({tuned} viewport(s) tuned)")
+        return {"FINISHED"}
+
+
+class RIGLOGIC_OT_apply_viewport_preset(bpy.types.Operator):
+    bl_idname = "riglogic.apply_viewport_preset"
+    bl_label = "Apply MetaHuman Viewport Preset"
+    bl_description = "Apply 65mm lens, tight clipping, studio cavity shading, and clean overlays"
+
+    def execute(self, context):
+        ws = context.window.workspace if context.window is not None else None
+        tuned = workspace_setup.apply_preset_to_workspace(ws, window=context.window) if ws is not None else 0
+        self.report({"INFO"}, f"Applied MetaHuman preset to {tuned} viewport(s)")
+        return {"FINISHED"}
 
 
 class RIGLOGIC_OT_inspect_head(bpy.types.Operator):
@@ -386,9 +450,62 @@ class RIGLOGIC_OT_reset_controls(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class RIGLOGIC_OT_ue_conform_match(bpy.types.Operator):
+    bl_idname = "riglogic.ue_conform_match"
+    bl_label = "Match Selected Mesh to MetaHuman (UE 5.9)"
+    bl_description = "Run UE 5.9 UnrealEditor-Cmd.exe headlessly to conform and export versioned DNA files"
+
+    def execute(self, context):
+        props = context.scene.riglogic_props
+        mesh_obj = context.view_layer.objects.active
+        if mesh_obj is None or mesh_obj.type != "MESH":
+            self.report({"ERROR"}, "Select a Mesh object.")
+            return {"CANCELLED"}
+        try:
+            res = ue_conform_bridge.run_ue_conform(
+                context=context,
+                mesh_obj=mesh_obj,
+                ue_cmd_exe=bpy.path.abspath(props.ue_cmd_exe),
+                uproject_path=bpy.path.abspath(props.ue_uproject),
+                output_root=bpy.path.abspath(props.ue_conform_output_dir),
+                asset_name=props.ue_conform_name,
+                mode=props.ue_conform_mode,
+                keep_ue_asset=props.ue_conform_keep_asset,
+            )
+            props.ue_conform_last_status = f"Exported: {os.path.basename(res['output_dir'])}"
+            if res.get("head_dna"):
+                props.head_dna_path = res["head_dna"]
+            if res.get("body_dna"):
+                props.body_dna_path = res["body_dna"]
+            if props.ue_conform_auto_import:
+                if res.get("head_dna") and res.get("body_dna"):
+                    mesh_builder.import_head_and_body(
+                        context,
+                        res["head_dna"],
+                        res["body_dna"],
+                        _make_import_options(props, "head", props.head_lod),
+                        _make_import_options(props, "body", props.body_lod),
+                        attach=props.attach_head_to_body,
+                    )
+                elif res.get("posed_dna"):
+                    mesh_builder.import_dna_to_scene(
+                        context,
+                        res["posed_dna"],
+                        _make_import_options(props, "body", 0),
+                    )
+        except Exception as exc:
+            props.ue_conform_last_status = f"Error: {exc}"
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"UE 5.9 conform done: {res['output_dir']}")
+        return {"FINISHED"}
+
+
 CLASSES = (
     RL_ControlItem,
     RL_SceneProps,
+    RIGLOGIC_OT_open_mhc_workspace,
+    RIGLOGIC_OT_apply_viewport_preset,
     RIGLOGIC_OT_inspect_head,
     RIGLOGIC_OT_inspect_body,
     RIGLOGIC_OT_import_head,
@@ -398,6 +515,7 @@ CLASSES = (
     RIGLOGIC_OT_unload_session,
     RIGLOGIC_OT_evaluate,
     RIGLOGIC_OT_reset_controls,
+    RIGLOGIC_OT_ue_conform_match,
 ) + ui_panel.CLASSES
 
 

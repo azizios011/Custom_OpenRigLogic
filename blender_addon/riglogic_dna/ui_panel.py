@@ -1,10 +1,10 @@
-"""Blender 3D Viewport N-Panel UI for MetaHuman Head + Body DNA & RigLogic (UE 5.9)."""
+"""Blender 3D Viewport N-Panel UI for MHC Creator workspace, DNA import, RigLogic, and UE 5.9 Conform."""
 
 from __future__ import annotations
 
 import bpy
 
-from . import riglogic_runtime
+from . import riglogic_runtime, workspace_setup
 
 
 def _draw_meta_box(layout, props, prefix: str, title: str):
@@ -26,9 +26,9 @@ def _draw_meta_box(layout, props, prefix: str, title: str):
     )
 
 
-class RIGLOGIC_PT_dna_import(bpy.types.Panel):
-    bl_label = "DNA Importer (UE 5.9)"
-    bl_idname = "RIGLOGIC_PT_dna_import"
+class RIGLOGIC_PT_mhc_workspace(bpy.types.Panel):
+    bl_label = "MHC Creator Workspace"
+    bl_idname = "RIGLOGIC_PT_mhc_workspace"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "RigLogic"
@@ -36,8 +36,43 @@ class RIGLOGIC_PT_dna_import(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         props = context.scene.riglogic_props
+        in_ws = workspace_setup.is_in_mhc_workspace(context)
+        empty = workspace_setup.is_viewport_empty(context)
 
-        # Head DNA
+        row = layout.row(align=True)
+        row.operator(
+            "riglogic.open_mhc_workspace",
+            text="Open MHC Creator" if not in_ws else "MHC Creator Active",
+            icon="WORKSPACE",
+        )
+        row.operator("riglogic.apply_viewport_preset", text="", icon="VIEW3D")
+
+        if in_ws and not empty:
+            layout.prop(props, "show_importer_when_nonempty", text="Show DNA Importer", toggle=True)
+
+
+class RIGLOGIC_PT_dna_import(bpy.types.Panel):
+    bl_label = "DNA Importer (UE 5.9)"
+    bl_idname = "RIGLOGIC_PT_dna_import"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "RigLogic"
+
+    @classmethod
+    def poll(cls, context):
+        # In MHC Creator workspace: show automatically when the viewport is empty
+        # (unless manually toggled back on). Outside it: always visible.
+        if workspace_setup.is_in_mhc_workspace(context):
+            if workspace_setup.is_viewport_empty(context):
+                return True
+            props = getattr(context.scene, "riglogic_props", None)
+            return bool(props and props.show_importer_when_nonempty)
+        return True
+
+    def draw(self, context):
+        layout = self.layout
+        props = context.scene.riglogic_props
+
         head_box = layout.box()
         head_box.label(text="Head DNA", icon="USER")
         row = head_box.row(align=True)
@@ -46,7 +81,6 @@ class RIGLOGIC_PT_dna_import(bpy.types.Panel):
         head_box.prop(props, "head_lod", text="Head LOD")
         _draw_meta_box(head_box, props, "head", "Head")
 
-        # Body DNA
         body_box = layout.box()
         body_box.label(text="Body DNA", icon="ARMATURE_DATA")
         row = body_box.row(align=True)
@@ -55,7 +89,6 @@ class RIGLOGIC_PT_dna_import(bpy.types.Panel):
         body_box.prop(props, "body_lod", text="Body LOD")
         _draw_meta_box(body_box, props, "body", "Body")
 
-        # Shared import options
         opt_box = layout.box()
         opt_box.label(text="Import Options", icon="IMPORT")
         opt_box.prop(props, "bone_length")
@@ -94,7 +127,11 @@ class RIGLOGIC_PT_rig_eval(bpy.types.Panel):
         sess = riglogic_runtime.get_session(arm_obj.name)
         role_tag = str(arm_obj.get("rl_role", "rig")).upper()
         row = layout.row(align=True)
-        row.operator("riglogic.load_session", text=f"Load {role_tag}" if sess is None else f"Reload {role_tag}", icon="PLAY" if sess is None else "FILE_REFRESH")
+        row.operator(
+            "riglogic.load_session",
+            text=f"Load {role_tag}" if sess is None else f"Reload {role_tag}",
+            icon="PLAY" if sess is None else "FILE_REFRESH",
+        )
         if sess is not None:
             row.operator("riglogic.unload_session", text="Unload", icon="CANCEL")
 
@@ -139,7 +176,41 @@ class RIGLOGIC_PT_rig_eval(bpy.types.Panel):
             col.prop(item, "value", text=item.name, slider=True)
 
 
+class RIGLOGIC_PT_ue_conform(bpy.types.Panel):
+    bl_label = "Match Mesh to MetaHuman (UE 5.9)"
+    bl_idname = "RIGLOGIC_PT_ue_conform"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "RigLogic"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        layout = self.layout
+        props = context.scene.riglogic_props
+
+        layout.prop(props, "ue_cmd_exe", text="UE Cmd")
+        layout.prop(props, "ue_uproject", text="Project")
+        layout.prop(props, "ue_conform_output_dir", text="Out Dir")
+        layout.prop(props, "ue_conform_name", text="Name")
+        layout.prop(props, "ue_conform_mode", expand=True)
+        layout.prop(props, "ue_conform_keep_asset")
+        layout.prop(props, "ue_conform_auto_import")
+
+        obj = context.view_layer.objects.active
+        can_run = obj is not None and obj.type == "MESH"
+        row = layout.row()
+        row.enabled = can_run
+        row.operator("riglogic.ue_conform_match", text="Match Selected Mesh (Headless UE)", icon="MOD_SHRINKWRAP")
+        if not can_run:
+            layout.label(text="Select a target Mesh object.", icon="INFO")
+
+        if props.ue_conform_last_status:
+            layout.label(text=props.ue_conform_last_status, icon="CHECKMARK")
+
+
 CLASSES = (
+    RIGLOGIC_PT_mhc_workspace,
     RIGLOGIC_PT_dna_import,
     RIGLOGIC_PT_rig_eval,
+    RIGLOGIC_PT_ue_conform,
 )
