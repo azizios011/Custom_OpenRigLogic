@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import bpy
 
-from . import riglogic_runtime, workspace_setup
+from . import body_landmarks, riglogic_runtime, workspace_setup
 
 
 def _draw_meta_box(layout, props, prefix: str, title: str):
@@ -50,6 +50,38 @@ class RIGLOGIC_PT_mhc_workspace(bpy.types.Panel):
         if in_ws and not empty:
             layout.prop(props, "show_importer_when_nonempty", text="Show DNA Importer", toggle=True)
 
+        # Quick Custom Mesh -> Landmark Detection -> Headless UE 5.9 Match directly under Show DNA Importer
+        cm_box = layout.box()
+        cm_box.label(text="Custom Mesh -> MetaHuman", icon="MESH_DATA")
+        cm_box.operator("riglogic.import_custom_mesh", text="Import Custom Mesh (FBX/OBJ/GLB)", icon="IMPORT")
+        cm_box.prop(props, "custom_mesh_body_only", text="Body Only")
+
+        active_obj = context.view_layer.objects.active
+        target_ok = active_obj is not None and active_obj.type == "MESH"
+        if target_ok:
+            cm_box.label(text=f"Target: {active_obj.name}", icon="CHECKMARK")
+        else:
+            cm_box.label(text="Target: select a Mesh", icon="INFO")
+
+        lm_row = cm_box.row(align=True)
+        lm_detect = lm_row.row(align=True)
+        lm_detect.enabled = target_ok
+        lm_detect.operator("riglogic.detect_landmarks", text="Detect & Draw Landmarks", icon="CON_TRACKTO")
+        lm_row.operator("riglogic.clear_landmarks", text="", icon="TRASH")
+
+        lm_count = len(body_landmarks.get_active_landmarks())
+        tog_row = cm_box.row(align=True)
+        tog_row.prop(props, "show_landmarks_overlay", text="Overlay")
+        tog_row.prop(props, "use_landmarks_in_solve", text="Use in Solve")
+        if lm_count > 0:
+            cm_box.label(text=f"Landmarks: {lm_count} active (orange=UE pinned)", icon="DOT")
+
+        match_row = cm_box.row()
+        match_row.enabled = target_ok
+        match_row.operator("riglogic.ue_conform_match", text="Match Against MetaHuman (UE)", icon="MOD_SHRINKWRAP")
+        if props.ue_conform_last_status:
+            cm_box.label(text=props.ue_conform_last_status, icon="INFO")
+
 
 class RIGLOGIC_PT_dna_import(bpy.types.Panel):
     bl_label = "DNA Importer (UE 5.9)"
@@ -60,8 +92,6 @@ class RIGLOGIC_PT_dna_import(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        # In MHC Creator workspace: show automatically when the viewport is empty
-        # (unless manually toggled back on). Outside it: always visible.
         if workspace_setup.is_in_mhc_workspace(context):
             if workspace_setup.is_viewport_empty(context):
                 return True
@@ -177,7 +207,7 @@ class RIGLOGIC_PT_rig_eval(bpy.types.Panel):
 
 
 class RIGLOGIC_PT_ue_conform(bpy.types.Panel):
-    bl_label = "Match Mesh to MetaHuman (UE 5.9)"
+    bl_label = "UE 5.9 Conform Settings"
     bl_idname = "RIGLOGIC_PT_ue_conform"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
@@ -187,25 +217,12 @@ class RIGLOGIC_PT_ue_conform(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         props = context.scene.riglogic_props
-
         layout.prop(props, "ue_cmd_exe", text="UE Cmd")
         layout.prop(props, "ue_uproject", text="Project")
         layout.prop(props, "ue_conform_output_dir", text="Out Dir")
         layout.prop(props, "ue_conform_name", text="Name")
-        layout.prop(props, "ue_conform_mode", expand=True)
         layout.prop(props, "ue_conform_keep_asset")
         layout.prop(props, "ue_conform_auto_import")
-
-        obj = context.view_layer.objects.active
-        can_run = obj is not None and obj.type == "MESH"
-        row = layout.row()
-        row.enabled = can_run
-        row.operator("riglogic.ue_conform_match", text="Match Selected Mesh (Headless UE)", icon="MOD_SHRINKWRAP")
-        if not can_run:
-            layout.label(text="Select a target Mesh object.", icon="INFO")
-
-        if props.ue_conform_last_status:
-            layout.label(text=props.ue_conform_last_status, icon="CHECKMARK")
 
 
 CLASSES = (

@@ -1,14 +1,14 @@
-"""Blender 5.3 add-on: MHC Creator workspace, DNA import, RigLogic, UE 5.9 headless conform."""
+"""Blender 5.3 add-on: MHC Creator workspace, DNA import, RigLogic, landmarks, UE 5.9 conform."""
 
 from __future__ import annotations
 
 bl_info = {
     "name": "MHC Creator (RigLogic & DNA)",
     "author": "Custom_OpenRigLogic",
-    "version": (0, 3, 0),
+    "version": (0, 4, 0),
     "blender": (5, 3, 0),
     "location": "View3D > Sidebar (N) > RigLogic | Workspace: MHC Creator",
-    "description": "MHC Creator workspace, read-only Head/Body DNA importer (UE 5.9), live RigLogic, and headless UE 5.9 conform bridge",
+    "description": "MHC Creator workspace, Head/Body DNA importer (UE 5.9), live RigLogic, custom-mesh body landmarks & headless UE conform",
     "category": "Import-Export",
 }
 
@@ -23,8 +23,17 @@ from bpy.props import (
     IntProperty,
     StringProperty,
 )
+from bpy_extras.io_utils import ImportHelper
 
-from . import dna_loader, mesh_builder, riglogic_runtime, ue_conform_bridge, ui_panel, workspace_setup
+from . import (
+    body_landmarks,
+    dna_loader,
+    mesh_builder,
+    riglogic_runtime,
+    ue_conform_bridge,
+    ui_panel,
+    workspace_setup,
+)
 
 _SUPPRESS_CALLBACK = False
 
@@ -134,6 +143,12 @@ def _make_import_options(props, role: str, lod: int) -> mesh_builder.ImportOptio
     )
 
 
+def _on_overlay_toggle(self, context):
+    for area in context.screen.areas if context.screen else ():
+        if area.type == "VIEW_3D":
+            area.tag_redraw()
+
+
 class RL_ControlItem(bpy.types.PropertyGroup):
     index: IntProperty(default=0)
     name: StringProperty(default="")
@@ -153,6 +168,21 @@ class RL_SceneProps(bpy.types.PropertyGroup):
         name="Show DNA Importer",
         default=False,
         description="In MHC Creator workspace, DNA Importer auto-shows when empty; toggle to reopen when objects exist",
+    )
+    custom_mesh_body_only: BoolProperty(
+        name="Body Only",
+        default=True,
+        description="Run body-only conform & body landmark detection on the imported custom mesh",
+    )
+    show_landmarks_overlay: BoolProperty(
+        name="Show Landmarks Overlay",
+        default=True,
+        update=_on_overlay_toggle,
+    )
+    use_landmarks_in_solve: BoolProperty(
+        name="Use Landmarks in UE Solve",
+        default=True,
+        description="Send detected/adjusted landmark positions as key_point_targets to UE 5.9",
     )
 
     head_dna_path: StringProperty(name="Head DNA", subtype="FILE_PATH", description="Read-only path to head.dna")
@@ -235,14 +265,6 @@ class RL_SceneProps(bpy.types.PropertyGroup):
         default=os.path.join(os.path.dirname(ue_conform_bridge.DEFAULT_UPROJECT), "Saved", "RLBridgeExports"),
     )
     ue_conform_name: StringProperty(name="Character Name", default="MatchedMH")
-    ue_conform_mode: EnumProperty(
-        name="Conform Mode",
-        items=[
-            ("BODY_ONLY", "Body Only", "Conform body topology without portrait landmark tracking"),
-            ("COMBINED", "Combined", "Render front portrait PNG and conform combined body + face"),
-        ],
-        default="BODY_ONLY",
-    )
     ue_conform_keep_asset: BoolProperty(
         name="Keep UE Character Asset",
         default=False,
@@ -258,7 +280,6 @@ class RL_SceneProps(bpy.types.PropertyGroup):
 class RIGLOGIC_OT_open_mhc_workspace(bpy.types.Operator):
     bl_idname = "riglogic.open_mhc_workspace"
     bl_label = "Open MHC Creator Workspace"
-    bl_description = "Create or switch to the MHC Creator workspace with MetaHuman viewport settings"
 
     def execute(self, context):
         ws, tuned = workspace_setup.open_or_create_mhc_workspace(context)
@@ -269,12 +290,91 @@ class RIGLOGIC_OT_open_mhc_workspace(bpy.types.Operator):
 class RIGLOGIC_OT_apply_viewport_preset(bpy.types.Operator):
     bl_idname = "riglogic.apply_viewport_preset"
     bl_label = "Apply MetaHuman Viewport Preset"
-    bl_description = "Apply 65mm lens, tight clipping, studio cavity shading, and clean overlays"
 
     def execute(self, context):
         ws = context.window.workspace if context.window is not None else None
         tuned = workspace_setup.apply_preset_to_workspace(ws, window=context.window) if ws is not None else 0
         self.report({"INFO"}, f"Applied MetaHuman preset to {tuned} viewport(s)")
+        return {"FINISHED"}
+
+
+class RIGLOGIC_OT_import_custom_mesh(bpy.types.Operator, ImportHelper):
+    bl_idname = "riglogic.import_custom_mesh"
+    bl_label = "Import Custom Mesh"
+    bl_description = "Import FBX / OBJ / GLB / glTF custom mesh and auto-detect body landmarks"
+    filter_glob: StringProperty(default="*.fbx;*.obj;*.glb;*.gltf", options={"HIDDEN"})
+
+    def execute(self, context):
+        path = bpy.path.abspath(self.filepath)
+        ext = os.path.splitext(path)[1].lower()
+        before = set(bpy.data.objects)
+        try:
+            if ext == ".fbx":
+                bpy.ops.import_scene.fbx(filepath=path)
+            elif ext == ".obj":
+                bpy.ops.wm.obj_import(filepath=path)
+            elif ext in (".glb", ".gltf"):
+                bpy.ops.import_scene.gltf(filepath=path)
+            else:
+                self.report({"ERROR"}, f"Unsupported mesh format: {ext}")
+                return {"CANCELLED"}
+        except Exception as exc:
+            self.report({"ERROR"}, f"Import failed: {exc}")
+            return {"CANCELLED"}
+
+        new_meshes = [o for o in bpy.data.objects if o not in before and o.type == "MESH"]
+        if not new_meshes:
+            self.report({"ERROR"}, "No mesh objects were imported.")
+            return {"CANCELLED"}
+
+        target = max(new_meshes, key=lambda o: len(o.data.vertices))
+        bpy.ops.object.select_all(action="DESELECT")
+        target.select_set(True)
+        context.view_layer.objects.active = target
+
+        props = context.scene.riglogic_props
+        props.ue_conform_name = os.path.splitext(os.path.basename(path))[0]
+        lms = body_landmarks.detect_body_landmarks(target)
+        n = body_landmarks.create_landmark_markers(context, lms, target.name)
+        props.show_landmarks_overlay = True
+        self.report({"INFO"}, f"Imported '{target.name}' ({len(target.data.vertices)} verts), detected {n} landmarks")
+        return {"FINISHED"}
+
+
+class RIGLOGIC_OT_detect_landmarks(bpy.types.Operator):
+    bl_idname = "riglogic.detect_landmarks"
+    bl_label = "Detect & Draw Landmarks"
+    bl_description = "Detect anatomical body landmarks on the active Mesh and draw editable markers"
+
+    def execute(self, context):
+        obj = context.view_layer.objects.active
+        if obj is None or obj.type != "MESH":
+            self.report({"ERROR"}, "Select a Mesh object first.")
+            return {"CANCELLED"}
+        try:
+            lms = body_landmarks.detect_body_landmarks(obj)
+            n = body_landmarks.create_landmark_markers(context, lms, obj.name)
+            context.scene.riglogic_props.show_landmarks_overlay = True
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        for area in context.screen.areas if context.screen else ():
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+        self.report({"INFO"}, f"Detected {n} body landmarks on '{obj.name}'")
+        return {"FINISHED"}
+
+
+class RIGLOGIC_OT_clear_landmarks(bpy.types.Operator):
+    bl_idname = "riglogic.clear_landmarks"
+    bl_label = "Clear Landmarks"
+
+    def execute(self, context):
+        removed = body_landmarks.clear_landmark_markers()
+        for area in context.screen.areas if context.screen else ():
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+        self.report({"INFO"}, f"Cleared {removed} landmark marker(s)")
         return {"FINISHED"}
 
 
@@ -453,7 +553,6 @@ class RIGLOGIC_OT_reset_controls(bpy.types.Operator):
 class RIGLOGIC_OT_ue_conform_match(bpy.types.Operator):
     bl_idname = "riglogic.ue_conform_match"
     bl_label = "Match Selected Mesh to MetaHuman (UE 5.9)"
-    bl_description = "Run UE 5.9 UnrealEditor-Cmd.exe headlessly to conform and export versioned DNA files"
 
     def execute(self, context):
         props = context.scene.riglogic_props
@@ -461,6 +560,18 @@ class RIGLOGIC_OT_ue_conform_match(bpy.types.Operator):
         if mesh_obj is None or mesh_obj.type != "MESH":
             self.report({"ERROR"}, "Select a Mesh object.")
             return {"CANCELLED"}
+
+        mode = "BODY_ONLY" if props.custom_mesh_body_only else "COMBINED"
+        kp_targets = None
+        if props.use_landmarks_in_solve:
+            lms = body_landmarks.get_active_landmarks()
+            if not lms:
+                lms = body_landmarks.detect_body_landmarks(mesh_obj)
+                body_landmarks.create_landmark_markers(context, lms, mesh_obj.name)
+            kp_targets = body_landmarks.build_ue_key_point_targets(
+                lms, ue_conform_bridge._blender_pos_m_to_ue_cm
+            )
+
         try:
             res = ue_conform_bridge.run_ue_conform(
                 context=context,
@@ -469,8 +580,9 @@ class RIGLOGIC_OT_ue_conform_match(bpy.types.Operator):
                 uproject_path=bpy.path.abspath(props.ue_uproject),
                 output_root=bpy.path.abspath(props.ue_conform_output_dir),
                 asset_name=props.ue_conform_name,
-                mode=props.ue_conform_mode,
+                mode=mode,
                 keep_ue_asset=props.ue_conform_keep_asset,
+                key_point_targets=kp_targets,
             )
             props.ue_conform_last_status = f"Exported: {os.path.basename(res['output_dir'])}"
             if res.get("head_dna"):
@@ -487,6 +599,12 @@ class RIGLOGIC_OT_ue_conform_match(bpy.types.Operator):
                         _make_import_options(props, "body", props.body_lod),
                         attach=props.attach_head_to_body,
                     )
+                elif res.get("body_dna"):
+                    mesh_builder.import_dna_to_scene(
+                        context,
+                        res["body_dna"],
+                        _make_import_options(props, "body", props.body_lod),
+                    )
                 elif res.get("posed_dna"):
                     mesh_builder.import_dna_to_scene(
                         context,
@@ -497,7 +615,7 @@ class RIGLOGIC_OT_ue_conform_match(bpy.types.Operator):
             props.ue_conform_last_status = f"Error: {exc}"
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
-        self.report({"INFO"}, f"UE 5.9 conform done: {res['output_dir']}")
+        self.report({"INFO"}, f"UE 5.9 conform done ({mode}): {res['output_dir']}")
         return {"FINISHED"}
 
 
@@ -506,6 +624,9 @@ CLASSES = (
     RL_SceneProps,
     RIGLOGIC_OT_open_mhc_workspace,
     RIGLOGIC_OT_apply_viewport_preset,
+    RIGLOGIC_OT_import_custom_mesh,
+    RIGLOGIC_OT_detect_landmarks,
+    RIGLOGIC_OT_clear_landmarks,
     RIGLOGIC_OT_inspect_head,
     RIGLOGIC_OT_inspect_body,
     RIGLOGIC_OT_import_head,
@@ -524,9 +645,11 @@ def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.riglogic_props = bpy.props.PointerProperty(type=RL_SceneProps)
+    body_landmarks.register_draw_handler()
 
 
 def unregister():
+    body_landmarks.unregister_draw_handler()
     riglogic_runtime.unload_all_sessions()
     if hasattr(bpy.types.Scene, "riglogic_props"):
         del bpy.types.Scene.riglogic_props

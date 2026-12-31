@@ -138,6 +138,7 @@ def run_ue_conform(
     asset_name: str,
     mode: str = "BODY_ONLY",
     keep_ue_asset: bool = False,
+    key_point_targets: dict[str, list[float]] | None = None,
     timeout_sec: int = 600,
 ) -> dict[str, Any]:
     """Export mesh, optionally render portrait, execute UE 5.9 headless conform, return result dict."""
@@ -171,6 +172,7 @@ def run_ue_conform(
         "asset_name": os.path.basename(run_dir),
         "result_json": result_path,
         "keep_ue_asset": bool(keep_ue_asset),
+        "key_point_targets": key_point_targets or {},
     }
     with open(job_path, "w", encoding="utf-8") as f:
         json.dump(job, f, indent=2)

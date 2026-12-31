@@ -167,6 +167,17 @@ def main() -> None:
             conform_params.conform_target_mesh.body_vertex_indices = body_indices
             target_mesh_key.body_mesh = target_mesh
 
+        kp_targets_raw = job.get("key_point_targets", {})
+        if kp_targets_raw:
+            kp_map = {}
+            for k_str, xyz in kp_targets_raw.items():
+                vi = int(k_str)
+                if 0 <= vi < len(body_vertices) or True:
+                    kp_map[vi] = unreal.Vector3f(float(xyz[0]), float(xyz[1]), float(xyz[2]))
+            conform_params.key_point_targets = kp_map
+            result["key_point_count"] = len(kp_map)
+            unreal.log(f"RL_CONFORM key_point_targets={len(kp_map)}")
+
         unreal.log(f"RL_CONFORM running mode={mode}, verts={len(body_vertices)}, tris={len(body_indices) // 3}")
         if not mh_sub.conform_to_target_meshes(character, target_mesh_key, conform_params):
             raise RuntimeError("conform_to_target_meshes returned False.")
