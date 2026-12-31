@@ -39,3 +39,6 @@
 /.vscode
 /.cache
 /.clang-format-tool
+
+# Built Python bindings copied for the Blender add-on
+/blender_addon/riglogic_dna/lib/
