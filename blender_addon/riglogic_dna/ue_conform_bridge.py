@@ -38,10 +38,25 @@ def _blender_pos_m_to_ue_cm(v: Vector) -> list[float]:
     return [float(v.x * 100.0), float(-v.y * 100.0), float(v.z * 100.0)]
 
 
+def get_origin_offset(mesh_obj: bpy.types.Object) -> Vector:
+    raw = mesh_obj.get("rl_origin_offset")
+    if raw is not None and len(raw) == 3:
+        return Vector((float(raw[0]), float(raw[1]), float(raw[2])))
+    return Vector((0.0, 0.0, 0.0))
+
+
 def _export_selected_fbx(context, mesh_obj: bpy.types.Object, fbx_path: str) -> None:
     prev_active = context.view_layer.objects.active
     prev_sel = list(context.selected_objects)
+    offset = get_origin_offset(mesh_obj)
+    move_obj = mesh_obj
+    while move_obj.parent is not None:
+        move_obj = move_obj.parent
+    prev_loc = move_obj.location.copy()
     try:
+        if offset.length > 1e-6:
+            move_obj.location = prev_loc - offset
+            context.view_layer.update()
         bpy.ops.object.select_all(action="DESELECT")
         mesh_obj.select_set(True)
         context.view_layer.objects.active = mesh_obj
@@ -59,6 +74,9 @@ def _export_selected_fbx(context, mesh_obj: bpy.types.Object, fbx_path: str) -> 
             mesh_smooth_type="FACE",
         )
     finally:
+        if offset.length > 1e-6:
+            move_obj.location = prev_loc
+            context.view_layer.update()
         bpy.ops.object.select_all(action="DESELECT")
         for o in prev_sel:
             if o.name in bpy.data.objects:

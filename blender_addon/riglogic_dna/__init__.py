@@ -298,10 +298,82 @@ class RIGLOGIC_OT_apply_viewport_preset(bpy.types.Operator):
         return {"FINISHED"}
 
 
+CUSTOM_MESH_PREFIX = "CustomMesh_"
+CUSTOM_MESH_COLLECTION = "RL_CustomMeshes"
+
+
+def _next_consistent_custom_name() -> str:
+    idx = 1
+    while True:
+        candidate = f"{CUSTOM_MESH_PREFIX}{idx:03d}"
+        if candidate not in bpy.data.objects and f"{candidate}_Mesh" not in bpy.data.meshes:
+            return candidate
+        idx += 1
+
+
+def _world_bbox(obj: bpy.types.Object):
+    from mathutils import Vector
+
+    corners = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+    xs = [c.x for c in corners]
+    ys = [c.y for c in corners]
+    zs = [c.z for c in corners]
+    return (min(xs), max(xs), min(ys), max(ys), min(zs), max(zs))
+
+
+def _place_custom_mesh_beside_existing(context, target: bpy.types.Object, exclude_objs: set[bpy.types.Object], gap: float = 0.35) -> str:
+    """Rename target consistently, move into RL_CustomMeshes, and place beside existing meshes."""
+    from mathutils import Vector
+
+    name = _next_consistent_custom_name()
+    target.name = name
+    target.data.name = f"{name}_Mesh"
+
+    coll = bpy.data.collections.get(CUSTOM_MESH_COLLECTION)
+    if coll is None:
+        coll = bpy.data.collections.new(CUSTOM_MESH_COLLECTION)
+        context.scene.collection.children.link(coll)
+    for c in list(target.users_collection):
+        c.objects.unlink(target)
+    coll.objects.link(target)
+
+    context.view_layer.update()
+    ref_meshes = [
+        o for o in context.scene.objects
+        if o.type == "MESH" and o not in exclude_objs and o != target
+    ]
+    move_root = target
+    while move_root.parent is not None:
+        move_root = move_root.parent
+
+    t_min_x, t_max_x, t_min_y, t_max_y, t_min_z, _t_max_z = _world_bbox(target)
+    t_cx = 0.5 * (t_min_x + t_max_x)
+    t_half_w = 0.5 * (t_max_x - t_min_x)
+    t_cy = 0.5 * (t_min_y + t_max_y)
+
+    # First compute offset that centers X/Y and seats feet at Z=0 (canonical UE origin)
+    origin_shift = Vector((-t_cx, -t_cy, -t_min_z))
+    if ref_meshes:
+        ref_max_x = max(_world_bbox(o)[1] for o in ref_meshes)
+        place_x = ref_max_x + gap + t_half_w
+        display_shift = Vector((place_x - t_cx, -t_cy, -t_min_z))
+    else:
+        display_shift = origin_shift.copy()
+
+    move_root.location += display_shift
+    context.view_layer.update()
+
+    # Store display offset relative to canonical UE origin (so FBX + keypoints stay centered in UE)
+    rel_offset = display_shift - origin_shift
+    target["rl_origin_offset"] = [float(rel_offset.x), float(rel_offset.y), float(rel_offset.z)]
+    target["rl_is_custom_target"] = True
+    return name
+
+
 class RIGLOGIC_OT_import_custom_mesh(bpy.types.Operator, ImportHelper):
     bl_idname = "riglogic.import_custom_mesh"
     bl_label = "Import Custom Mesh"
-    bl_description = "Import FBX / OBJ / GLB / glTF custom mesh and auto-detect body landmarks"
+    bl_description = "Import FBX / OBJ / GLB / glTF custom mesh next to MetaHuman with consistent naming and auto landmarks"
     filter_glob: StringProperty(default="*.fbx;*.obj;*.glb;*.gltf", options={"HIDDEN"})
 
     def execute(self, context):
@@ -322,22 +394,26 @@ class RIGLOGIC_OT_import_custom_mesh(bpy.types.Operator, ImportHelper):
             self.report({"ERROR"}, f"Import failed: {exc}")
             return {"CANCELLED"}
 
-        new_meshes = [o for o in bpy.data.objects if o not in before and o.type == "MESH"]
+        new_objs = {o for o in bpy.data.objects if o not in before}
+        new_meshes = [o for o in new_objs if o.type == "MESH"]
         if not new_meshes:
             self.report({"ERROR"}, "No mesh objects were imported.")
             return {"CANCELLED"}
 
         target = max(new_meshes, key=lambda o: len(o.data.vertices))
+        consistent_name = _place_custom_mesh_beside_existing(context, target, new_objs)
+        target["rl_source_file"] = path
+
         bpy.ops.object.select_all(action="DESELECT")
         target.select_set(True)
         context.view_layer.objects.active = target
 
         props = context.scene.riglogic_props
-        props.ue_conform_name = os.path.splitext(os.path.basename(path))[0]
+        props.ue_conform_name = consistent_name
         lms = body_landmarks.detect_body_landmarks(target)
         n = body_landmarks.create_landmark_markers(context, lms, target.name)
         props.show_landmarks_overlay = True
-        self.report({"INFO"}, f"Imported '{target.name}' ({len(target.data.vertices)} verts), detected {n} landmarks")
+        self.report({"INFO"}, f"Imported '{consistent_name}' ({len(target.data.vertices)} verts), detected {n} landmarks")
         return {"FINISHED"}
 
 
@@ -568,8 +644,9 @@ class RIGLOGIC_OT_ue_conform_match(bpy.types.Operator):
             if not lms:
                 lms = body_landmarks.detect_body_landmarks(mesh_obj)
                 body_landmarks.create_landmark_markers(context, lms, mesh_obj.name)
+            origin_offset = ue_conform_bridge.get_origin_offset(mesh_obj)
             kp_targets = body_landmarks.build_ue_key_point_targets(
-                lms, ue_conform_bridge._blender_pos_m_to_ue_cm
+                lms, lambda p: ue_conform_bridge._blender_pos_m_to_ue_cm(p - origin_offset)
             )
 
         try:
