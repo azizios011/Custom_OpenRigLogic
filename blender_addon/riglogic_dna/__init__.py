@@ -173,7 +173,12 @@ class RL_SceneProps(bpy.types.PropertyGroup):
     custom_mesh_body_only: BoolProperty(
         name="Body Only",
         default=True,
-        description="Run body-only conform & body landmark detection on the imported custom mesh",
+        description="Run body-only conform & adjust DNA head onto the fitted body",
+    )
+    keep_dna_height: BoolProperty(
+        name="Keep DNA Height",
+        default=True,
+        description="Normalize custom target height to source DNA height so the fitted mesh keeps DNA scale with custom proportions",
     )
     show_landmarks_overlay: BoolProperty(
         name="Show Landmarks Overlay",
@@ -672,6 +677,7 @@ class RIGLOGIC_OT_fit_dna_to_custom(bpy.types.Operator):
                 context,
                 mesh_obj,
                 body_only=props.custom_mesh_body_only,
+                keep_dna_height=props.keep_dna_height,
                 surface_fit=props.surface_fit_strength,
                 smooth_passes=props.surface_fit_smooth_passes,
                 gap=0.35,

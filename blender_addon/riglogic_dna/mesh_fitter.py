@@ -1,8 +1,14 @@
-"""Pure-Blender DNA Body RBF fitter + BVHTree Surface/Volume Fit + DNA Head adjustment.
+"""Pure-Blender DNA Body + Head fitter (height-normalized proportions, neck-plane split, safe RBF head).
 
-Creates a non-destructive copy of the source DNA Body (and all DNA Head meshes when Body Only
-is checked) inside collection RL_Fitted_<CustomName>, positioned to the LEFT (-X) of the
-source MetaHuman. Never modifies source MHC objects, CustomMesh objects, or .dna files.
+- Non-destructively normalizes the target mesh height to match source MHC height when
+  keep_dna_height=True (so the fitted character keeps DNA height with custom proportions).
+- Splits target logically at neck_base.z (no polygon cuts):
+    * Body zone: 21-landmark RBF + BVHTree surface/volume fit + Taubin smoothing.
+    * Head zone: smooth low-frequency envelope RBF anchored to FitBody's neck ring,
+      applied across all 9 head meshes + head bones + sparse shape-key deltas, while
+      keeping eyeballs uniformly scaled & spherical.
+- Places the new fitted character to the LEFT (-X) of source MHC.
+- Never modifies source MHC, CustomMesh, or original .dna files.
 """
 
 from __future__ import annotations
@@ -14,7 +20,7 @@ import numpy as np
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
-from . import body_landmarks, mesh_builder, ue_conform_bridge
+from . import body_landmarks, ue_conform_bridge
 
 
 def _world_bbox(obj: bpy.types.Object) -> tuple[float, float, float, float, float, float]:
@@ -37,6 +43,16 @@ def _collection_bbox(objects: list[bpy.types.Object]) -> tuple[float, float, flo
         min(b[4] for b in bboxes),
         max(b[5] for b in bboxes),
     )
+
+
+def _mesh_world_verts(obj: bpy.types.Object) -> np.ndarray:
+    me = obj.data
+    n = len(me.vertices)
+    flat = np.empty(n * 3, dtype=np.float64)
+    me.vertices.foreach_get("co", flat)
+    pts_l = flat.reshape((n, 3))
+    mw = np.array(obj.matrix_world, dtype=np.float64)
+    return pts_l @ mw[:3, :3].T + mw[:3, 3]
 
 
 def _find_source_mhc(context, exclude_obj: bpy.types.Object | None = None):
@@ -103,6 +119,19 @@ class _BiharmonicRBF3D:
             out[i : i + chunk_size] = d @ self.weights + chunk @ self.linear + self.bias
         return out
 
+    def local_jacobian(self, pt: np.ndarray, eps: float = 1e-3) -> np.ndarray:
+        """Finite-difference 3x3 Jacobian df/dx at pt (for preserving shape keys & eyeball scale)."""
+        p = np.asarray(pt, dtype=np.float64).reshape((1, 3))
+        probes = np.repeat(p, 6, axis=0)
+        for k in range(3):
+            probes[2 * k, k] += eps
+            probes[2 * k + 1, k] -= eps
+        vals = self.eval(probes)
+        J = np.empty((3, 3), dtype=np.float64)
+        for k in range(3):
+            J[:, k] = (vals[2 * k] - vals[2 * k + 1]) / (2.0 * eps)
+        return J
+
 
 def _duplicate_hierarchy(arm_obj, root_meshes, coll, name_prefix: str):
     new_arm = None
@@ -146,8 +175,8 @@ def _warp_armature_bones(context, arm_obj: bpy.types.Object, rbf: _BiharmonicRBF
         mw_inv = np.linalg.inv(mw)
         heads = np.array([tuple(eb.head) for eb in ebs], dtype=np.float64)
         tails = np.array([tuple(eb.tail) for eb in ebs], dtype=np.float64)
-        heads_new = (rbf.eval(heads @ mw[:3, :3].T + mw[:3, 3])) @ mw_inv[:3, :3].T + mw_inv[:3, 3]
-        tails_new = (rbf.eval(tails @ mw[:3, :3].T + mw[:3, 3])) @ mw_inv[:3, :3].T + mw_inv[:3, 3]
+        heads_new = rbf.eval(heads @ mw[:3, :3].T + mw[:3, 3]) @ mw_inv[:3, :3].T + mw_inv[:3, 3]
+        tails_new = rbf.eval(tails @ mw[:3, :3].T + mw[:3, 3]) @ mw_inv[:3, :3].T + mw_inv[:3, 3]
         for i, eb in enumerate(ebs):
             h = Vector(heads_new[i].tolist())
             t = Vector(tails_new[i].tolist())
@@ -166,43 +195,98 @@ def _warp_armature_bones(context, arm_obj: bpy.types.Object, rbf: _BiharmonicRBF
                     pass
 
 
-def _warp_mesh_vertices(mesh_obj: bpy.types.Object, rbf: _BiharmonicRBF3D) -> None:
+def _warp_mesh_vertices(mesh_obj: bpy.types.Object, rbf: _BiharmonicRBF3D, warp_shape_keys: bool = False) -> int:
     me = mesh_obj.data
     n = len(me.vertices)
     if n == 0:
-        return
-    flat = np.empty(n * 3, dtype=np.float64)
-    me.vertices.foreach_get("co", flat)
-    pts_l = flat.reshape((n, 3))
+        return 0
     mw = np.array(mesh_obj.matrix_world, dtype=np.float64)
     mw_inv = np.linalg.inv(mw)
-    pts_new_l = rbf.eval(pts_l @ mw[:3, :3].T + mw[:3, 3]) @ mw_inv[:3, :3].T + mw_inv[:3, 3]
-    me.vertices.foreach_set("co", pts_new_l.astype(np.float32).ravel())
-    me.update()
+    rot_w = mw[:3, :3]
+    rot_inv = mw_inv[:3, :3]
 
-
-def _build_target_bvh_canonical(target_obj: bpy.types.Object, origin_offset: Vector) -> BVHTree:
-    """Build a BVHTree of target_obj in canonical centered space (world - origin_offset)."""
-    me = target_obj.data
-    n = len(me.vertices)
     flat = np.empty(n * 3, dtype=np.float64)
     me.vertices.foreach_get("co", flat)
-    pts_l = flat.reshape((n, 3))
-    mw = np.array(target_obj.matrix_world, dtype=np.float64)
+    orig_local = flat.reshape((n, 3))
+    orig_world = orig_local @ rot_w.T + mw[:3, 3]
+    new_world = rbf.eval(orig_world)
+    new_local = new_world @ rot_inv.T + mw_inv[:3, 3]
+
+    me.vertices.foreach_set("co", new_local.astype(np.float32).ravel())
+
+    sk_updated = 0
+    if warp_shape_keys and me.shape_keys is not None and len(me.shape_keys.key_blocks) > 0:
+        # Transform sparse blend-shape deltas by the smooth mean local Jacobian (fast, keeps RigLogic shapes intact)
+        center_w = orig_world.mean(axis=0)
+        J_local = rot_inv @ rbf.local_jacobian(center_w, eps=0.01) @ rot_w
+        kbs = me.shape_keys.key_blocks
+        basis_kb = kbs[0]
+        basis_flat = np.empty(n * 3, dtype=np.float64)
+        basis_kb.data.foreach_get("co", basis_flat)
+        basis_local = basis_flat.reshape((n, 3))
+        basis_kb.data.foreach_set("co", new_local.astype(np.float32).ravel())
+        for kb in kbs[1:]:
+            sk_flat = np.empty(n * 3, dtype=np.float64)
+            kb.data.foreach_get("co", sk_flat)
+            delta = sk_flat.reshape((n, 3)) - basis_local
+            warped_delta = delta @ J_local.T
+            kb.data.foreach_set("co", (new_local + warped_delta).astype(np.float32).ravel())
+            sk_updated += 1
+
+    me.update()
+    return sk_updated
+
+
+def _warp_eyeball_rigid_uniform(mesh_obj: bpy.types.Object, rbf: _BiharmonicRBF3D) -> float:
+    """Move eyeball to warped socket center and scale uniformly so it stays 100% spherical."""
+    me = mesh_obj.data
+    n = len(me.vertices)
+    if n == 0:
+        return 1.0
+    mw = np.array(mesh_obj.matrix_world, dtype=np.float64)
+    mw_inv = np.linalg.inv(mw)
+
+    flat = np.empty(n * 3, dtype=np.float64)
+    me.vertices.foreach_get("co", flat)
+    pts_w = flat.reshape((n, 3)) @ mw[:3, :3].T + mw[:3, 3]
+    center_w = pts_w.mean(axis=0)
+    new_center_w = rbf.eval(center_w.reshape((1, 3)))[0]
+
+    J = rbf.local_jacobian(center_w, eps=0.005)
+    sv = np.linalg.svd(J, compute_uv=False)
+    uni_scale = float(np.clip(np.cbrt(max(float(sv[0] * sv[1] * sv[2]), 1e-6)), 0.5, 2.2))
+
+    new_pts_w = new_center_w + (pts_w - center_w) * uni_scale
+    new_pts_l = new_pts_w @ mw_inv[:3, :3].T + mw_inv[:3, 3]
+    me.vertices.foreach_set("co", new_pts_l.astype(np.float32).ravel())
+    me.update()
+    return uni_scale
+
+
+def _build_target_bvh_canonical(
+    target_obj: bpy.types.Object,
+    origin_offset: Vector,
+    scale_to_mhc: float,
+    z_clip_max: float | None = None,
+) -> BVHTree:
+    pts_w = _mesh_world_verts(target_obj)
     off = np.array([origin_offset.x, origin_offset.y, origin_offset.z], dtype=np.float64)
-    pts_w = pts_l @ mw[:3, :3].T + mw[:3, 3] - off
-    polys = [tuple(p.vertices) for p in me.polygons]
-    return BVHTree.FromPolygons(pts_w.tolist(), polys)
+    pts_c = (pts_w - off) * scale_to_mhc
+    me = target_obj.data
+    if z_clip_max is None:
+        polys = [tuple(p.vertices) for p in me.polygons]
+    else:
+        polys = [tuple(p.vertices) for p in me.polygons if pts_c[list(p.vertices), 2].min() <= z_clip_max]
+    return BVHTree.FromPolygons(pts_c.tolist(), polys)
 
 
-def _build_edge_arrays(me: bpy.types.Mesh) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _build_edge_arrays(me: bpy.types.Mesh):
     e_count = len(me.edges)
     v_count = len(me.vertices)
     edges = np.empty(e_count * 2, dtype=np.int64)
     me.edges.foreach_get("vertices", edges)
     edges = edges.reshape((e_count, 2))
-    u = edges[:, 0]
-    v = edges[:, 1]
+    u, v = edges[:, 0], edges[:, 1]
     deg = np.zeros(v_count, dtype=np.float64)
     np.add.at(deg, u, 1.0)
     np.add.at(deg, v, 1.0)
@@ -210,17 +294,7 @@ def _build_edge_arrays(me: bpy.types.Mesh) -> tuple[np.ndarray, np.ndarray, np.n
     return u, v, deg
 
 
-def _taubin_smooth_inplace(
-    pts: np.ndarray,
-    u: np.ndarray,
-    v: np.ndarray,
-    deg: np.ndarray,
-    weights: np.ndarray,
-    iterations: int,
-    lam: float = 0.45,
-    mu: float = -0.47,
-) -> np.ndarray:
-    """Volume-preserving Taubin smoothing weighted by vertex mask w."""
+def _taubin_smooth_inplace(pts, u, v, deg, weights, iterations: int, lam: float = 0.45, mu: float = -0.47):
     out = pts.copy()
     w_col = weights[:, None]
     for _ in range(iterations):
@@ -228,8 +302,7 @@ def _taubin_smooth_inplace(
             acc = np.zeros_like(out)
             np.add.at(acc, u, out[v])
             np.add.at(acc, v, out[u])
-            lap = acc / deg[:, None] - out
-            out += (factor * w_col) * lap
+            out += (factor * w_col) * (acc / deg[:, None] - out)
     return out
 
 
@@ -248,7 +321,6 @@ def _surface_volume_fit(
     smooth_passes: int = 4,
     outer_iters: int = 3,
 ) -> dict[str, float]:
-    """Project RBF-aligned DNA body onto bulky target surface using normal ray-casts + Taubin smoothing."""
     me = mesh_obj.data
     n = len(me.vertices)
     if n == 0 or strength <= 0.0:
@@ -268,16 +340,15 @@ def _surface_volume_fit(
     max_z = float(pts_w[:, 2].max())
     body_h = max(max_z - min_z, 0.2)
     max_x_abs = max(float(np.abs(pts_w[:, 0]).max()), 0.2)
-    max_dist = 0.22 * body_h
+    max_dist = 0.24 * body_h
 
-    # Protection mask: keep neck seam watertight (0.0), protect soles & delicate fingertips
     w_neck = np.clip((max_z - 0.015 * body_h - pts_w[:, 2]) / (0.045 * body_h), 0.0, 1.0)
     w_sole = np.clip((pts_w[:, 2] - (min_z + 0.008 * body_h)) / (0.020 * body_h), 0.25, 1.0)
     w_hand = np.where(np.abs(pts_w[:, 0]) > 0.88 * max_x_abs, 0.35, 1.0)
     mask = w_neck * w_sole * w_hand
 
     u, v, deg = _build_edge_arrays(me)
-    step_weights = (0.45, 0.65, 0.85)[:outer_iters] if outer_iters <= 3 else [min(0.85, 0.35 + 0.2 * k) for k in range(outer_iters)]
+    step_weights = (0.45, 0.65, 0.85)[:outer_iters]
 
     for it_idx, step_w in enumerate(step_weights):
         me.vertices.foreach_set("co", (pts_w @ mw_inv[:3, :3].T + mw_inv[:3, 3]).astype(np.float32).ravel())
@@ -285,18 +356,16 @@ def _surface_volume_fit(
         nrm_flat = np.empty(n * 3, dtype=np.float64)
         me.vertices.foreach_get("normal", nrm_flat)
         nrms_w = nrm_flat.reshape((n, 3)) @ rot_w.T
-        nrm_lens = np.linalg.norm(nrms_w, axis=1, keepdims=True)
-        nrm_lens[nrm_lens == 0.0] = 1.0
-        nrms_w /= nrm_lens
+        lens = np.linalg.norm(nrms_w, axis=1, keepdims=True)
+        lens[lens == 0.0] = 1.0
+        nrms_w /= lens
 
         target_pts = pts_w.copy()
         for i in range(n):
-            wi = float(mask[i])
-            if wi <= 1e-3:
+            if mask[i] <= 1e-3:
                 continue
             p_vec = Vector((float(pts_w[i, 0]), float(pts_w[i, 1]), float(pts_w[i, 2])))
             n_vec = Vector((float(nrms_w[i, 0]), float(nrms_w[i, 1]), float(nrms_w[i, 2])))
-
             best_loc = None
             best_dist = max_dist
             for sign in (1.0, -1.0):
@@ -304,12 +373,10 @@ def _surface_volume_fit(
                 if loc is not None and dist < best_dist and (hit_nrm.dot(n_vec) > -0.35):
                     best_loc = loc
                     best_dist = dist
-
             if best_loc is None:
                 loc, hit_nrm, _fidx, dist = target_bvh.find_nearest(p_vec, max_dist)
                 if loc is not None and (hit_nrm.dot(n_vec) > -0.25):
                     best_loc = loc
-
             if best_loc is not None:
                 target_pts[i, 0] = best_loc.x
                 target_pts[i, 1] = best_loc.y
@@ -317,13 +384,11 @@ def _surface_volume_fit(
 
         blend = (step_w * strength) * mask[:, None]
         pts_w = pts_w + blend * (target_pts - pts_w)
-
         passes = smooth_passes if it_idx == len(step_weights) - 1 else max(2, smooth_passes // 2)
         if passes > 0:
             pts_w = _taubin_smooth_inplace(pts_w, u, v, deg, mask, iterations=passes)
 
-    pts_l = pts_w @ mw_inv[:3, :3].T + mw_inv[:3, 3]
-    me.vertices.foreach_set("co", pts_l.astype(np.float32).ravel())
+    me.vertices.foreach_set("co", (pts_w @ mw_inv[:3, :3].T + mw_inv[:3, 3]).astype(np.float32).ravel())
     me.update()
 
     mean_after, p95_after = _measure_bvh_distance(pts_w, target_bvh)
@@ -332,6 +397,127 @@ def _surface_volume_fit(
         "p95_before_m": round(p95_before, 5),
         "mean_after_m": round(mean_after, 5),
         "p95_after_m": round(p95_after, 5),
+    }
+
+
+def _slice_envelope_points(pts: np.ndarray, z_fracs: tuple[float, ...], z_min: float, z_max: float) -> np.ndarray:
+    """Extract 4 cardinal envelope points (left/+X, right/-X, front/-Y, back/+Y) at each height slice."""
+    h = max(z_max - z_min, 0.05)
+    band = max(0.06 * h, 0.008)
+    out = []
+    for f in z_fracs:
+        zc = z_min + f * h
+        s = pts[np.abs(pts[:, 2] - zc) <= band]
+        if len(s) < 8:
+            s = pts
+        # Use robust percentiles so single stray vertices/hair don't spike the envelope
+        x_hi = float(np.percentile(s[:, 0], 96))
+        x_lo = float(np.percentile(s[:, 0], 4))
+        y_lo = float(np.percentile(s[:, 1], 4))   # front (-Y in Blender)
+        y_hi = float(np.percentile(s[:, 1], 96))  # back (+Y in Blender)
+        cx = 0.5 * (x_hi + x_lo)
+        cy = 0.5 * (y_hi + y_lo)
+        out.append([x_hi, cy, zc])
+        out.append([x_lo, cy, zc])
+        out.append([cx, y_lo, zc])
+        out.append([cx, y_hi, zc])
+    # Add crown point
+    top = pts[pts[:, 2] >= z_max - 0.03 * h]
+    if len(top) > 0:
+        out.append([float(top[:, 0].mean()), float(top[:, 1].mean()), float(z_max)])
+    else:
+        out.append([float(pts[:, 0].mean()), float(pts[:, 1].mean()), float(z_max)])
+    return np.array(out, dtype=np.float64)
+
+
+def _fit_dna_head_non_destructive(
+    context,
+    fit_head_arm: bpy.types.Object | None,
+    fit_head_meshes: list[bpy.types.Object],
+    target_pts_canonical: np.ndarray,
+    tgt_neck_z: float,
+    fit_body_mesh: bpy.types.Object,
+) -> dict[str, Any]:
+    """Smooth low-frequency envelope RBF for DNA Head + neck-ring lock + spherical eyeballs."""
+    head_main = max(fit_head_meshes, key=lambda o: len(o.data.vertices))
+    h_pts = _mesh_world_verts(head_main)
+    fb_pts = _mesh_world_verts(fit_body_mesh)
+
+    # Isolate head zone non-destructively at neck_base.z (small overlap margin for neck seam)
+    overlap = 0.03
+    tgt_head_pts = target_pts_canonical[target_pts_canonical[:, 2] >= tgt_neck_z - overlap]
+    if len(tgt_head_pts) < 30:
+        return {"skipped": True, "reason": "insufficient head vertices above neck plane"}
+
+    # Source head bounds (focus on actual face/cranium region above neck seam)
+    fb_top_z = float(fb_pts[:, 2].max())
+    src_h_min_z = float(h_pts[:, 2].min())
+    src_h_max_z = float(h_pts[:, 2].max())
+    tgt_h_min_z = float(tgt_head_pts[:, 2].min())
+    tgt_h_max_z = float(tgt_head_pts[:, 2].max())
+
+    # 1. Source neck ring points matched directly to FitBody's top neck boundary ring (watertight!)
+    src_neck_band = h_pts[h_pts[:, 2] <= src_h_min_z + 0.04 * (src_h_max_z - src_h_min_z)]
+    fb_neck_band = fb_pts[fb_pts[:, 2] >= fb_top_z - 0.025]
+    if len(src_neck_band) < 8 or len(fb_neck_band) < 8:
+        src_neck_band = h_pts
+        fb_neck_band = fb_pts
+
+    src_env = []
+    dst_env = []
+
+    def _add_ring_pairs(src_r: np.ndarray, dst_r: np.ndarray):
+        sx_hi, sx_lo = float(np.percentile(src_r[:, 0], 95)), float(np.percentile(src_r[:, 0], 5))
+        sy_lo, sy_hi = float(np.percentile(src_r[:, 1], 5)), float(np.percentile(src_r[:, 1], 95))
+        sz = float(np.median(src_r[:, 2]))
+        scx, scy = 0.5 * (sx_hi + sx_lo), 0.5 * (sy_hi + sy_lo)
+
+        dx_hi, dx_lo = float(np.percentile(dst_r[:, 0], 95)), float(np.percentile(dst_r[:, 0], 5))
+        dy_lo, dy_hi = float(np.percentile(dst_r[:, 1], 5)), float(np.percentile(dst_r[:, 1], 95))
+        dz = float(np.median(dst_r[:, 2]))
+        dcx, dcy = 0.5 * (dx_hi + dx_lo), 0.5 * (dy_hi + dy_lo)
+
+        src_env.extend([[sx_hi, scy, sz], [sx_lo, scy, sz], [scx, sy_lo, sz], [scx, sy_hi, sz]])
+        dst_env.extend([[dx_hi, dcy, dz], [dx_lo, dcy, dz], [dcx, dy_lo, dz], [dcx, dy_hi, dz]])
+
+    # Neck seam lock (from DNA head bottom ring -> FitBody top neck ring)
+    _add_ring_pairs(src_neck_band, fb_neck_band)
+
+    # Low-frequency head envelope: jaw/chin (0.30), cheek/midface (0.52), brow/cranium (0.76), crown (1.0)
+    z_fracs = (0.30, 0.52, 0.76)
+    src_slice_pts = _slice_envelope_points(h_pts, z_fracs, max(src_h_min_z, fb_top_z - 0.14), src_h_max_z)
+    dst_slice_pts = _slice_envelope_points(tgt_head_pts, z_fracs, max(tgt_h_min_z, fb_top_z - 0.04), tgt_h_max_z)
+
+    src_all = np.vstack([np.array(src_env, dtype=np.float64), src_slice_pts])
+    dst_all = np.vstack([np.array(dst_env, dtype=np.float64), dst_slice_pts])
+
+    # Slightly higher regularization keeps facial proportions natural and avoids collapsing lids/lips
+    head_rbf = _BiharmonicRBF3D(src_all, dst_all, reg=2e-3)
+
+    if fit_head_arm is not None:
+        _warp_armature_bones(context, fit_head_arm, head_rbf)
+        for pb in fit_head_arm.pose.bones:
+            for c in [c for c in pb.constraints if c.name == "RL_AttachToBody"]:
+                pb.constraints.remove(c)
+
+    eye_scales: dict[str, float] = {}
+    shape_keys_updated = 0
+    for hm in fit_head_meshes:
+        low = hm.name.lower()
+        if "eyeleft" in low or "eyeright" in low:
+            eye_scales[hm.name] = round(_warp_eyeball_rigid_uniform(hm, head_rbf), 4)
+        else:
+            shape_keys_updated += _warp_mesh_vertices(hm, head_rbf, warp_shape_keys=("head_lod" in low))
+
+    # Measure post-fit head neck seam gap vs FitBody top Z
+    h_post = _mesh_world_verts(head_main)
+    return {
+        "skipped": False,
+        "envelope_pairs": int(len(src_all)),
+        "shape_keys_updated": int(shape_keys_updated),
+        "eye_scales": eye_scales,
+        "head_z_range": [round(float(h_post[:, 2].min()), 3), round(float(h_post[:, 2].max()), 3)],
+        "fit_body_top_z": round(fb_top_z, 3),
     }
 
 
@@ -362,55 +548,16 @@ def _place_collection_left_of(context, created_objs: list[bpy.types.Object], ref
     return shift
 
 
-def _adjust_head_to_fitted_body(
-    head_arm: bpy.types.Object | None,
-    head_meshes: list[bpy.types.Object],
-    orig_body_lms: dict[str, Vector],
-    fitted_body_lms: dict[str, Vector],
-    src_target_lms: dict[str, Vector],
-) -> dict[str, Any]:
-    orig_neck = orig_body_lms["neck_base"]
-    fit_neck = fitted_body_lms["neck_base"]
-    orig_sh_span = max((orig_body_lms["shoulder_l"] - orig_body_lms["shoulder_r"]).length, 0.1)
-    fit_sh_span = max((fitted_body_lms["shoulder_l"] - fitted_body_lms["shoulder_r"]).length, 0.1)
-    sh_ratio = fit_sh_span / orig_sh_span
-
-    if "head_top" in src_target_lms and "neck_base" in src_target_lms:
-        target_head_h = max(src_target_lms["head_top"].z - src_target_lms["neck_base"].z, 0.10)
-        orig_head_h = 0.27
-        if head_meshes:
-            hb = _collection_bbox(head_meshes)
-            orig_head_h = max(hb[5] - orig_neck.z, 0.15)
-        h_ratio = target_head_h / orig_head_h
-        scale_factor = float(np.clip(0.55 * h_ratio + 0.45 * sh_ratio, 0.5, 2.2))
-    else:
-        scale_factor = float(np.clip(sh_ratio, 0.5, 2.2))
-
-    mat_adjust = (
-        Matrix.Translation(fit_neck)
-        @ Matrix.Diagonal((scale_factor, scale_factor, scale_factor, 1.0))
-        @ Matrix.Translation(-orig_neck)
-    )
-    roots = [head_arm] if head_arm is not None else head_meshes
-    for root in roots:
-        root.matrix_world = mat_adjust @ root.matrix_world
-
-    return {
-        "scale_factor": round(scale_factor, 4),
-        "orig_neck": tuple(round(v, 4) for v in orig_neck),
-        "fit_neck": tuple(round(v, 4) for v in fit_neck),
-    }
-
-
 def fit_dna_to_custom_mesh(
     context,
     target_mesh: bpy.types.Object,
     body_only: bool = True,
+    keep_dna_height: bool = True,
     surface_fit: float = 0.85,
     smooth_passes: int = 4,
     gap: float = 0.35,
 ) -> dict[str, Any]:
-    """RBF landmark fit + BVHTree surface/volume fit + adjusted DNA Head placed left of source MHC."""
+    """Fit DNA Body (+ smooth non-destructive DNA Head) onto target mesh proportions, placed left of MHC."""
     if target_mesh is None or target_mesh.type != "MESH":
         raise ValueError("Select a target Custom Mesh object first.")
 
@@ -418,13 +565,27 @@ def fit_dna_to_custom_mesh(
     if src_body_mesh is None:
         raise RuntimeError("No source DNA Body mesh found in scene. Import Head/Body DNA first.")
 
+    src_head_children = [c for c in src_head_arm.children if c.type == "MESH"] if src_head_arm is not None else []
+    src_all_objs = [src_body_mesh] + src_head_children
+    mhc_bbox = _collection_bbox(src_all_objs)
+    mhc_total_h = max(mhc_bbox[5] - mhc_bbox[4], 0.5)
+
+    tgt_bbox = _world_bbox(target_mesh)
+    tgt_total_h = max(tgt_bbox[5] - tgt_bbox[4], 0.1)
+    scale_to_mhc = (mhc_total_h / tgt_total_h) if keep_dna_height else 1.0
+
     src_lms = body_landmarks.detect_body_landmarks(src_body_mesh, body_only_headless=True)
     tgt_lms = body_landmarks.get_active_landmarks()
     if not tgt_lms:
         tgt_lms = body_landmarks.detect_body_landmarks(target_mesh, body_only_headless=False)
 
     origin_offset = ue_conform_bridge.get_origin_offset(target_mesh)
-    tgt_lms_canonical = {k: (v - origin_offset) for k, v in tgt_lms.items()}
+    tgt_lms_norm = {k: (v - origin_offset) * scale_to_mhc for k, v in tgt_lms.items()}
+
+    # Non-destructive target vertices in normalized canonical space
+    off_np = np.array([origin_offset.x, origin_offset.y, origin_offset.z], dtype=np.float64)
+    tgt_pts_norm = (_mesh_world_verts(target_mesh) - off_np) * scale_to_mhc
+    tgt_neck_z = float(tgt_lms_norm["neck_base"].z)
 
     pair_keys = [
         k for k in (
@@ -433,73 +594,79 @@ def fit_dna_to_custom_mesh(
             "pelvis", "hip_l", "hip_r", "knee_l", "knee_r",
             "ankle_l", "ankle_r", "toe_l", "toe_r", "heel_l", "heel_r",
         )
-        if k in src_lms and k in tgt_lms_canonical
+        if k in src_lms and k in tgt_lms_norm
     ]
     src_pts = np.array([tuple(src_lms[k]) for k in pair_keys], dtype=np.float64)
-    dst_pts = np.array([tuple(tgt_lms_canonical[k]) for k in pair_keys], dtype=np.float64)
-
+    dst_pts = np.array([tuple(tgt_lms_norm[k]) for k in pair_keys], dtype=np.float64)
     rbf = _BiharmonicRBF3D(src_pts, dst_pts, reg=2e-4)
 
     base_name = target_mesh.name
     coll = _create_fitted_collection(context, base_name)
     created_objs: list[bpy.types.Object] = []
 
+    # 1. Duplicate & warp DNA Body (RBF + BVHTree surface fit limited to BODY zone below neck plane)
     body_children = [c for c in src_body_arm.children if c.type == "MESH"] if src_body_arm else [src_body_mesh]
     fit_body_arm, fit_body_meshes = _duplicate_hierarchy(src_body_arm, body_children, coll, f"{base_name}_FitBody")
     if fit_body_arm is not None:
         _warp_armature_bones(context, fit_body_arm, rbf)
         created_objs.append(fit_body_arm)
     for bm in fit_body_meshes:
-        _warp_mesh_vertices(bm, rbf)
+        _warp_mesh_vertices(bm, rbf, warp_shape_keys=False)
         created_objs.append(bm)
 
     fit_body_main = max(fit_body_meshes, key=lambda o: len(o.data.vertices))
-    warped_src_pts = rbf.eval(src_pts)
-    lm_err_m = float(np.max(np.linalg.norm(warped_src_pts - dst_pts, axis=1)))
+    lm_err_m = float(np.max(np.linalg.norm(rbf.eval(src_pts) - dst_pts, axis=1)))
 
-    # Stage 2: BVHTree Surface/Volume Fit onto bulky target silhouette + Taubin smooth
     surf_stats = {"mean_before_m": 0.0, "p95_before_m": 0.0, "mean_after_m": 0.0, "p95_after_m": 0.0}
     if surface_fit > 0.0:
-        target_bvh = _build_target_bvh_canonical(target_mesh, origin_offset)
+        # Non-destructive body zone cutoff: z <= neck_base.z + small overlap
+        body_bvh = _build_target_bvh_canonical(
+            target_mesh,
+            origin_offset,
+            scale_to_mhc=scale_to_mhc,
+            z_clip_max=tgt_neck_z + 0.05 * mhc_total_h,
+        )
         surf_stats = _surface_volume_fit(
             fit_body_main,
-            target_bvh,
+            body_bvh,
             strength=float(surface_fit),
             smooth_passes=int(smooth_passes),
         )
 
     context.view_layer.update()
-    fit_lms_post = body_landmarks.detect_body_landmarks(fit_body_main, body_only_headless=True)
 
+    # 2. When Body Only is checked: fit DNA Head smoothly across all 9 meshes + head bones + shape keys
     head_info: dict[str, Any] = {}
     fit_head_arm = None
     fit_head_meshes: list[bpy.types.Object] = []
     if body_only and src_head_arm is not None:
-        src_head_children = [c for c in src_head_arm.children if c.type == "MESH"]
         fit_head_arm, fit_head_meshes = _duplicate_hierarchy(src_head_arm, src_head_children, coll, f"{base_name}_FitHead")
-        head_info = _adjust_head_to_fitted_body(
-            fit_head_arm, fit_head_meshes, src_lms, fit_lms_post, tgt_lms_canonical
+        head_info = _fit_dna_head_non_destructive(
+            context,
+            fit_head_arm,
+            fit_head_meshes,
+            tgt_pts_norm,
+            tgt_neck_z,
+            fit_body_main,
         )
         if fit_head_arm is not None:
-            for pb in fit_head_arm.pose.bones:
-                for c in [c for c in pb.constraints if c.name == "RL_AttachToBody"]:
-                    pb.constraints.remove(c)
             created_objs.append(fit_head_arm)
         created_objs.extend(fit_head_meshes)
 
-    ref_objs: list[bpy.types.Object] = [src_body_mesh]
-    if src_head_arm is not None:
-        ref_objs.extend([c for c in src_head_arm.children if c.type == "MESH"])
-    shift = _place_collection_left_of(context, created_objs, ref_objs, gap=gap)
+    shift = _place_collection_left_of(context, created_objs, src_all_objs, gap=gap)
+    final_bbox = _collection_bbox(created_objs)
 
     return {
         "collection": coll.name,
+        "scale_to_mhc": round(scale_to_mhc, 4),
+        "mhc_height_m": round(mhc_total_h, 4),
+        "fitted_height_m": round(final_bbox[5] - final_bbox[4], 4),
         "fitted_body_mesh": fit_body_main.name,
         "fitted_body_verts": len(fit_body_main.data.vertices),
         "fitted_head_meshes": len(fit_head_meshes),
         "landmark_pairs": len(pair_keys),
         "rbf_max_landmark_err_m": round(lm_err_m, 6),
         "surface_fit": surf_stats,
-        "head_adjust": head_info,
+        "head_fit": head_info,
         "shift_xyz": tuple(round(v, 4) for v in shift),
     }

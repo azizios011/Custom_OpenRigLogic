@@ -50,11 +50,13 @@ class RIGLOGIC_PT_mhc_workspace(bpy.types.Panel):
         if in_ws and not empty:
             layout.prop(props, "show_importer_when_nonempty", text="Show DNA Importer", toggle=True)
 
-        # Quick Custom Mesh -> Landmark Detection -> Headless UE 5.9 Match directly under Show DNA Importer
         cm_box = layout.box()
         cm_box.label(text="Custom Mesh -> MetaHuman", icon="MESH_DATA")
         cm_box.operator("riglogic.import_custom_mesh", text="Import Custom Mesh (FBX/OBJ/GLB)", icon="IMPORT")
-        cm_box.prop(props, "custom_mesh_body_only", text="Body Only")
+
+        mode_row = cm_box.row(align=True)
+        mode_row.prop(props, "custom_mesh_body_only", text="Body Only")
+        mode_row.prop(props, "keep_dna_height", text="Keep DNA Height")
 
         active_obj = context.view_layer.objects.active
         target_ok = active_obj is not None and active_obj.type == "MESH"
@@ -79,12 +81,11 @@ class RIGLOGIC_PT_mhc_workspace(bpy.types.Panel):
         surf_row = cm_box.row(align=True)
         surf_row.prop(props, "surface_fit_strength", text="Surface Fit", slider=True)
         surf_row.prop(props, "surface_fit_smooth_passes", text="Smooth")
-        surf_row = cm_box.row(align=True)
-        surf_row.prop(props, "surface_fit_strength", text="Surface Fit", slider=True)
-        surf_row.prop(props, "surface_fit_smooth_passes", text="Smooth")
+
         fit_row = cm_box.row()
         fit_row.enabled = target_ok
         fit_row.operator("riglogic.fit_dna_to_custom", text="Create Adjusted DNA Mesh (Left)", icon="MOD_MESHDEFORM")
+
         match_row = cm_box.row()
         match_row.enabled = target_ok
         match_row.operator("riglogic.ue_conform_match", text="Match Against MetaHuman (UE)", icon="MOD_SHRINKWRAP")
