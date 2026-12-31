@@ -34,8 +34,8 @@ def make_versioned_output_dir(root_dir: str, base_name: str) -> str:
 
 
 def _blender_pos_m_to_ue_cm(v: Vector) -> list[float]:
-    """Explicit conversion: Blender RH (Z-up, -Y front, +X char-left, m) -> UE LH (Z-up, +X front, +Y char-right, cm)."""
-    return [float(-v.y * 100.0), float(-v.x * 100.0), float(v.z * 100.0)]
+    """Explicit conversion matching imported FBX & UE MetaHuman (+Y front, +X char-left, +Z up, cm)."""
+    return [float(v.x * 100.0), float(-v.y * 100.0), float(v.z * 100.0)]
 
 
 def _export_selected_fbx(context, mesh_obj: bpy.types.Object, fbx_path: str) -> None:
@@ -124,7 +124,7 @@ def _render_front_portrait(context, mesh_obj: bpy.types.Object, png_path: str, s
 
     return {
         "location_cm": _blender_pos_m_to_ue_cm(cam_pos),
-        "rotation_deg": [0.0, 180.0, 0.0],  # looks toward -X in UE (facing character nose at +X)
+        "rotation_deg": [0.0, -90.0, 0.0],  # looks toward -Y in UE (matches example_conform_from_custom_mesh.py)
         "fov_deg": fov_deg,
     }
 
