@@ -148,8 +148,11 @@ static swig_module_info* GetSwigModule(const char* type_table_name) {
     return static_cast<swig_module_info*>(type_pointer);
 }
 
+#define RL_SWIG_STR_IMPL(x) #x
+#define RL_SWIG_STR(x) RL_SWIG_STR_IMPL(x)
+
 SWIGRUNTIME swig_module_info* SWIG_Python_GetModule_Patched(void *SWIGUNUSEDPARM(clientdata)) {
-    swig_module_info* module = GetSwigModule(SWIG_EXPAND_AND_QUOTE_STRING(PYDNA_SWIG_TYPE_TABLE));
+    swig_module_info* module = GetSwigModule(RL_SWIG_STR(PYDNA_SWIG_TYPE_TABLE));
     return module;
 }
 
