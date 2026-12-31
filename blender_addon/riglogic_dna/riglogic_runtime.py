@@ -52,6 +52,18 @@ class RigSession:
 _SESSIONS: dict[str, RigSession] = {}
 
 
+def resolve_rig_armature(context) -> bpy.types.Object | None:
+    """Return active Armature, or parent Armature when one of its child meshes is selected."""
+    obj = context.view_layer.objects.active
+    if obj is None:
+        return None
+    if obj.type == "ARMATURE":
+        return obj
+    if obj.type == "MESH" and obj.parent is not None and obj.parent.type == "ARMATURE":
+        return obj.parent
+    return None
+
+
 def get_session(armature_name: str) -> RigSession | None:
     return _SESSIONS.get(armature_name)
 

@@ -1,12 +1,13 @@
 """Build Blender Armature, Meshes, UVs, Normals, Skin Weights, and Shape Keys from DNA.
 
-Uses bpy.data directly wherever possible; mode_set is only used inside edit_bones creation
-and the prior active object/mode is restored in a finally block.
+Supports importing Head DNA, Body DNA, or both into one shared character collection.
+Never modifies source .dna files.
 """
 
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -18,12 +19,14 @@ from .dna_loader import (
     build_conversion_spec,
     compute_neutral_local_matrices,
     compute_neutral_world_matrices,
+    resolve_character_name,
 )
 
 
 @dataclass
 class ImportOptions:
     lod: int = 0
+    role: str = "head"  # "head" or "body"
     import_armature: bool = True
     import_meshes: bool = True
     import_uvs: bool = True
@@ -31,22 +34,29 @@ class ImportOptions:
     import_skin_weights: bool = True
     import_blend_shapes: bool = True
     bone_length: float = 0.02
+    collection: bpy.types.Collection | None = None
+    character_name: str | None = None
 
 
-def _get_or_create_collection(name: str, context) -> bpy.types.Collection:
+def get_or_create_collection(name: str, context) -> bpy.types.Collection:
+    existing = bpy.data.collections.get(name)
+    if existing is not None:
+        return existing
     coll = bpy.data.collections.new(name)
     context.scene.collection.children.link(coll)
     return coll
 
 
-def _build_armature(context, coll, reader, spec, rig_name: str, lod: int, bone_length: float) -> bpy.types.Object:
+def _build_armature(
+    context, coll, reader, spec, arm_name: str, bone_length: float
+) -> bpy.types.Object:
     joint_count = reader.getJointCount()
     joint_names = [reader.getJointName(i) for i in range(joint_count)]
     local_mats = compute_neutral_local_matrices(reader, spec)
     world_mats = compute_neutral_world_matrices(reader, local_mats)
 
-    arm_data = bpy.data.armatures.new(f"{rig_name}_Armature")
-    arm_obj = bpy.data.objects.new(f"{rig_name}_LOD{lod}", arm_data)
+    arm_data = bpy.data.armatures.new(f"{arm_name}_Armature")
+    arm_obj = bpy.data.objects.new(arm_name, arm_data)
     coll.objects.link(arm_obj)
 
     prev_active = context.view_layer.objects.active
@@ -121,7 +131,6 @@ def _build_mesh_object(
     mesh.from_pydata(verts_bl.tolist(), [], faces)
     mesh.update()
 
-    # UVs aligned strictly with face_layouts loop order
     if options.import_uvs and reader.getVertexTextureCoordinateCount(mesh_idx) > 0:
         us = reader.getVertexTextureCoordinateUs(mesh_idx)
         vs = reader.getVertexTextureCoordinateVs(mesh_idx)
@@ -135,7 +144,6 @@ def _build_mesh_object(
         if len(flat_uvs) == len(uv_layer.data) * 2:
             uv_layer.data.foreach_set("uv", flat_uvs)
 
-    # Custom split normals aligned strictly with face_layouts loop order
     if options.import_normals and reader.getVertexNormalCount(mesh_idx) > 0:
         nxs = reader.getVertexNormalXs(mesh_idx)
         nys = reader.getVertexNormalYs(mesh_idx)
@@ -158,7 +166,6 @@ def _build_mesh_object(
     obj = bpy.data.objects.new(mesh_name, mesh)
     coll.objects.link(obj)
 
-    # Skin weights mapped by joint NAME (never assuming index match with Blender)
     if options.import_skin_weights and reader.getSkinWeightsCount(mesh_idx) > 0:
         groups_by_name: dict[str, bpy.types.VertexGroup] = {}
         sw_count = min(reader.getSkinWeightsCount(mesh_idx), v_count)
@@ -175,7 +182,6 @@ def _build_mesh_object(
                     groups_by_name[j_name] = vg
                 vg.add((v_idx,), float(w), "REPLACE")
 
-    # Blend shapes imported as Shape Keys named from DefinitionReader
     if options.import_blend_shapes and reader.getBlendShapeTargetCount(mesh_idx) > 0:
         obj.shape_key_add(name="Basis", from_mix=False)
         target_count = reader.getBlendShapeTargetCount(mesh_idx)
@@ -204,25 +210,50 @@ def _build_mesh_object(
     return obj
 
 
+def attach_head_to_body(head_arm_obj: bpy.types.Object, body_arm_obj: bpy.types.Object) -> list[str]:
+    """Constrain Head armature root bone(s) to matching Body bone(s) by name."""
+    attached: list[str] = []
+    body_bones = body_arm_obj.data.bones
+    for bone in head_arm_obj.data.bones:
+        if bone.parent is not None:
+            continue
+        if bone.name not in body_bones:
+            continue
+        pb = head_arm_obj.pose.bones.get(bone.name)
+        if pb is None:
+            continue
+        for old_c in [c for c in pb.constraints if c.name == "RL_AttachToBody"]:
+            pb.constraints.remove(old_c)
+        c = pb.constraints.new(type="COPY_TRANSFORMS")
+        c.name = "RL_AttachToBody"
+        c.target = body_arm_obj
+        c.subtarget = bone.name
+        attached.append(bone.name)
+    head_arm_obj.update_tag()
+    return attached
+
+
 def import_dna_to_scene(context, dna_path: str, options: ImportOptions) -> dict[str, Any]:
-    """Import DNA into a new collection. Never modifies the source .dna file."""
+    """Import one DNA file (head or body) into a collection. Never modifies source .dna."""
     with DNADocument(dna_path) as doc:
         r = doc.reader
         d = doc.dna
         lod_count = r.getLODCount()
         if options.lod < 0 or options.lod >= lod_count:
-            raise ValueError(f"LOD {options.lod} out of range (available: 0..{max(lod_count - 1, 0)})")
+            raise ValueError(
+                f"{options.role.upper()} LOD {options.lod} out of range (available: 0..{max(lod_count - 1, 0)})"
+            )
 
         spec = build_conversion_spec(r, d)
-        rig_name = r.getName() or "RigLogicCharacter"
-        coll = _get_or_create_collection(f"RL_{rig_name}_LOD{options.lod}", context)
+        char_name = options.character_name or resolve_character_name(dna_path, r.getName())
+        role_label = options.role.capitalize()
+        coll = options.collection or get_or_create_collection(f"RL_{char_name}", context)
+        arm_name = f"{char_name}_{role_label}_LOD{options.lod}"
 
         joint_names = [r.getJointName(i) for i in range(r.getJointCount())]
         arm_obj = None
         if options.import_armature and joint_names:
-            arm_obj = _build_armature(
-                context, coll, r, spec, rig_name, options.lod, options.bone_length
-            )
+            arm_obj = _build_armature(context, coll, r, spec, arm_name, options.bone_length)
 
         imported_meshes: list[str] = []
         if options.import_meshes:
@@ -235,14 +266,16 @@ def import_dna_to_scene(context, dna_path: str, options: ImportOptions) -> dict[
 
         if arm_obj is not None:
             arm_obj["rl_dna_path"] = doc.filepath
+            arm_obj["rl_role"] = options.role
             arm_obj["rl_lod"] = int(options.lod)
-            arm_obj["rl_name"] = rig_name
+            arm_obj["rl_name"] = char_name
             arm_obj["rl_format"] = f"{r.getFileFormatGeneration()}.{r.getFileFormatVersion()}"
             arm_obj["rl_mesh_names_json"] = json.dumps(imported_meshes)
             arm_obj["rl_joint_names_json"] = json.dumps(joint_names)
 
         return {
             "collection": coll.name,
+            "role": options.role,
             "armature": arm_obj.name if arm_obj is not None else None,
             "meshes": imported_meshes,
             "joint_count": len(joint_names),
@@ -251,5 +284,43 @@ def import_dna_to_scene(context, dna_path: str, options: ImportOptions) -> dict[
             "translation_unit": spec.translation_unit_name,
             "rotation_unit": spec.rotation_unit_name,
             "coordinate_system": spec.coord_sys_name,
+            "basis_det": spec.basis_det,
             "flip_winding": spec.flip_winding,
         }
+
+
+def import_head_and_body(
+    context,
+    head_path: str,
+    body_path: str,
+    head_options: ImportOptions,
+    body_options: ImportOptions,
+    attach: bool = True,
+) -> dict[str, Any]:
+    """Import Head and Body DNA into one shared character collection."""
+    char_name = resolve_character_name(head_path) if head_path and os.path.isfile(head_path) else resolve_character_name(body_path)
+    coll = get_or_create_collection(f"RL_{char_name}", context)
+
+    body_options.role = "body"
+    body_options.collection = coll
+    body_options.character_name = char_name
+    body_res = import_dna_to_scene(context, body_path, body_options)
+
+    head_options.role = "head"
+    head_options.collection = coll
+    head_options.character_name = char_name
+    head_res = import_dna_to_scene(context, head_path, head_options)
+
+    attached_bones: list[str] = []
+    if attach and head_res["armature"] and body_res["armature"]:
+        head_arm = bpy.data.objects.get(head_res["armature"])
+        body_arm = bpy.data.objects.get(body_res["armature"])
+        if head_arm is not None and body_arm is not None:
+            attached_bones = attach_head_to_body(head_arm, body_arm)
+
+    return {
+        "collection": coll.name,
+        "head": head_res,
+        "body": body_res,
+        "attached_bones": attached_bones,
+    }

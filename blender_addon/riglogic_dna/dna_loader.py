@@ -43,8 +43,11 @@ def _direction_to_blender_vec(direction_val: int, dna_mod) -> tuple[float, float
       (x, y, z) -> (y, -x, z), det = +1.
     """
     mapping = {
-        dna_mod.Direction_right: (1.0, 0.0, 0.0),
-        dna_mod.Direction_left: (-1.0, 0.0, 0.0),
+        # Anatomical character directions in Blender Front Ortho (-Y front, +Z up):
+        # character left (clavicle_l) = +X (screen-right), character right = -X (screen-left).
+        # Gives det = +1.0 and flip_winding = False for MetaHuman (X:left, Y:up, Z:front).
+        dna_mod.Direction_left: (1.0, 0.0, 0.0),
+        dna_mod.Direction_right: (-1.0, 0.0, 0.0),
         dna_mod.Direction_up: (0.0, 0.0, 1.0),
         dna_mod.Direction_down: (0.0, 0.0, -1.0),
         dna_mod.Direction_front: (0.0, -1.0, 0.0),
@@ -277,6 +280,25 @@ def compute_neutral_world_matrices(reader, local_mats: list[Matrix]) -> list[Mat
         return mat
 
     return [_resolve(i) for i in range(j_count)]
+
+
+def resolve_character_name(filepath: str, dna_name: str = "") -> str:
+    """Resolve character display name via ExportManifest.json -> folder name -> DNA name."""
+    folder = os.path.dirname(os.path.abspath(filepath))
+    manifest_path = os.path.join(folder, "ExportManifest.json")
+    if os.path.isfile(manifest_path):
+        try:
+            import json
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            mh_name = str(data.get("metaHumanName", "")).strip()
+            if mh_name:
+                return mh_name
+        except Exception:
+            pass
+    if dna_name and dna_name.strip():
+        return dna_name.strip()
+    return os.path.basename(folder) or os.path.splitext(os.path.basename(filepath))[0]
 
 
 def extract_metadata(filepath: str) -> dict[str, Any]:

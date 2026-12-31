@@ -1,16 +1,18 @@
-"""Blender 5.3 add-on for MetaHuman DNA import & RigLogic runtime evaluation."""
+"""Blender 5.3 add-on for MetaHuman Head + Body DNA import & RigLogic evaluation."""
 
 from __future__ import annotations
 
 bl_info = {
     "name": "RigLogic DNA Importer & Evaluator",
     "author": "Custom_OpenRigLogic",
-    "version": (0, 1, 0),
+    "version": (0, 2, 0),
     "blender": (5, 3, 0),
     "location": "View3D > Sidebar (N) > RigLogic",
-    "description": "Read-only MetaHuman DNA importer (UE 5.9 / DNA 2.8) and live RigLogic evaluator",
+    "description": "Read-only MetaHuman Head & Body DNA importer (UE 5.9) and live RigLogic evaluator",
     "category": "Import-Export",
 }
+
+import os
 
 import bpy
 from bpy.props import (
@@ -27,32 +29,42 @@ from . import dna_loader, mesh_builder, riglogic_runtime, ui_panel
 _SUPPRESS_CALLBACK = False
 
 
+def _effective_mode(props, sess) -> str:
+    if sess.ri.getGUIControlCount() == 0:
+        return "RAW"
+    return props.control_mode
+
+
 def _on_control_value_update(self, context):
     if _SUPPRESS_CALLBACK:
         return
     props = context.scene.riglogic_props
-    arm_obj = context.view_layer.objects.active
-    if arm_obj is None or arm_obj.type != "ARMATURE":
+    arm_obj = riglogic_runtime.resolve_rig_armature(context)
+    if arm_obj is None:
         return
     sess = riglogic_runtime.get_session(arm_obj.name)
     if sess is None:
         return
-    if props.control_mode == "GUI":
+    mode = _effective_mode(props, sess)
+    if mode == "GUI":
         if 0 <= self.index < sess.ri.getGUIControlCount():
             sess.ri.setGUIControl(self.index, float(self.value))
     else:
         if 0 <= self.index < sess.ri.getRawControlCount():
             sess.ri.setRawControl(self.index, float(self.value))
     if props.auto_evaluate:
-        riglogic_runtime.evaluate(arm_obj, sess, props.control_mode)
+        riglogic_runtime.evaluate(arm_obj, sess, mode)
 
 
 def _populate_control_items(props, sess) -> None:
     global _SUPPRESS_CALLBACK
     _SUPPRESS_CALLBACK = True
     try:
+        mode = _effective_mode(props, sess)
+        if mode == "RAW" and props.control_mode != "RAW":
+            props.control_mode = "RAW"
         props.controls.clear()
-        if props.control_mode == "GUI":
+        if mode == "GUI":
             names = sess.gui_control_names
             count = sess.ri.getGUIControlCount()
             getter = sess.ri.getGUIControl
@@ -72,12 +84,54 @@ def _populate_control_items(props, sess) -> None:
 
 
 def _on_control_mode_update(self, context):
-    arm_obj = context.view_layer.objects.active
-    if arm_obj is None or arm_obj.type != "ARMATURE":
+    if _SUPPRESS_CALLBACK:
+        return
+    arm_obj = riglogic_runtime.resolve_rig_armature(context)
+    if arm_obj is None:
         return
     sess = riglogic_runtime.get_session(arm_obj.name)
     if sess is not None:
         _populate_control_items(self, sess)
+
+
+def _store_metadata(props, prefix: str, meta: dict) -> None:
+    setattr(props, f"{prefix}_meta_loaded", True)
+    setattr(props, f"{prefix}_meta_name", str(meta["name"]))
+    setattr(props, f"{prefix}_meta_format", str(meta["format"]))
+    setattr(props, f"{prefix}_meta_translation_unit", str(meta["translation_unit"]))
+    setattr(props, f"{prefix}_meta_rotation_unit", str(meta["rotation_unit"]))
+    setattr(props, f"{prefix}_meta_coord_sys", str(meta["coordinate_system"]))
+    setattr(props, f"{prefix}_meta_rot_seq", str(meta["rotation_sequence"]))
+    setattr(props, f"{prefix}_meta_rot_sign", str(meta["rotation_sign"]))
+    setattr(props, f"{prefix}_meta_winding", str(meta["face_winding"]))
+    setattr(props, f"{prefix}_meta_lod_count", int(meta["lod_count"]))
+    setattr(props, f"{prefix}_meta_joint_count", int(meta["joint_count"]))
+    setattr(props, f"{prefix}_meta_mesh_count", int(meta["mesh_count"]))
+    setattr(props, f"{prefix}_meta_gui_count", int(meta["gui_control_count"]))
+    setattr(props, f"{prefix}_meta_raw_count", int(meta["raw_control_count"]))
+    setattr(props, f"{prefix}_meta_bs_count", int(meta["blend_shape_channel_count"]))
+
+
+def _autofill_sibling(props, picked_path: str, sibling_attr: str, sibling_filename: str) -> None:
+    if getattr(props, sibling_attr):
+        return
+    candidate = os.path.join(os.path.dirname(os.path.abspath(picked_path)), sibling_filename)
+    if os.path.isfile(candidate):
+        setattr(props, sibling_attr, candidate)
+
+
+def _make_import_options(props, role: str, lod: int) -> mesh_builder.ImportOptions:
+    return mesh_builder.ImportOptions(
+        lod=lod,
+        role=role,
+        import_armature=props.import_armature,
+        import_meshes=props.import_meshes,
+        import_uvs=props.import_uvs,
+        import_normals=props.import_normals,
+        import_skin_weights=props.import_skin_weights,
+        import_blend_shapes=props.import_blend_shapes,
+        bone_length=props.bone_length,
+    )
 
 
 class RL_ControlItem(bpy.types.PropertyGroup):
@@ -95,13 +149,16 @@ class RL_ControlItem(bpy.types.PropertyGroup):
 
 
 class RL_SceneProps(bpy.types.PropertyGroup):
-    dna_path: StringProperty(
-        name="DNA File",
-        subtype="FILE_PATH",
-        description="Read-only path to a MetaHuman .dna file",
-    )
-    import_lod: IntProperty(name="LOD", default=0, min=0, max=15)
+    head_dna_path: StringProperty(name="Head DNA", subtype="FILE_PATH", description="Read-only path to head.dna")
+    body_dna_path: StringProperty(name="Body DNA", subtype="FILE_PATH", description="Read-only path to body.dna")
+    head_lod: IntProperty(name="Head LOD", default=0, min=0, max=15)
+    body_lod: IntProperty(name="Body LOD", default=0, min=0, max=15)
     bone_length: FloatProperty(name="Bone Length (m)", default=0.02, min=0.001, max=1.0)
+    attach_head_to_body: BoolProperty(
+        name="Attach Head to Body",
+        default=True,
+        description="Constrain Head root bone (e.g. spine_04) to matching Body bone by name",
+    )
     import_armature: BoolProperty(name="Armature", default=True)
     import_meshes: BoolProperty(name="Meshes", default=True)
     import_uvs: BoolProperty(name="UVs", default=True)
@@ -109,21 +166,37 @@ class RL_SceneProps(bpy.types.PropertyGroup):
     import_skin_weights: BoolProperty(name="Skin Weights", default=True)
     import_blend_shapes: BoolProperty(name="Shape Keys", default=True)
 
-    meta_loaded: BoolProperty(default=False)
-    meta_name: StringProperty(default="")
-    meta_format: StringProperty(default="")
-    meta_translation_unit: StringProperty(default="")
-    meta_rotation_unit: StringProperty(default="")
-    meta_coord_sys: StringProperty(default="")
-    meta_rot_seq: StringProperty(default="")
-    meta_rot_sign: StringProperty(default="")
-    meta_winding: StringProperty(default="")
-    meta_lod_count: IntProperty(default=0)
-    meta_joint_count: IntProperty(default=0)
-    meta_mesh_count: IntProperty(default=0)
-    meta_gui_count: IntProperty(default=0)
-    meta_raw_count: IntProperty(default=0)
-    meta_bs_count: IntProperty(default=0)
+    head_meta_loaded: BoolProperty(default=False)
+    head_meta_name: StringProperty(default="")
+    head_meta_format: StringProperty(default="")
+    head_meta_translation_unit: StringProperty(default="")
+    head_meta_rotation_unit: StringProperty(default="")
+    head_meta_coord_sys: StringProperty(default="")
+    head_meta_rot_seq: StringProperty(default="")
+    head_meta_rot_sign: StringProperty(default="")
+    head_meta_winding: StringProperty(default="")
+    head_meta_lod_count: IntProperty(default=0)
+    head_meta_joint_count: IntProperty(default=0)
+    head_meta_mesh_count: IntProperty(default=0)
+    head_meta_gui_count: IntProperty(default=0)
+    head_meta_raw_count: IntProperty(default=0)
+    head_meta_bs_count: IntProperty(default=0)
+
+    body_meta_loaded: BoolProperty(default=False)
+    body_meta_name: StringProperty(default="")
+    body_meta_format: StringProperty(default="")
+    body_meta_translation_unit: StringProperty(default="")
+    body_meta_rotation_unit: StringProperty(default="")
+    body_meta_coord_sys: StringProperty(default="")
+    body_meta_rot_seq: StringProperty(default="")
+    body_meta_rot_sign: StringProperty(default="")
+    body_meta_winding: StringProperty(default="")
+    body_meta_lod_count: IntProperty(default=0)
+    body_meta_joint_count: IntProperty(default=0)
+    body_meta_mesh_count: IntProperty(default=0)
+    body_meta_gui_count: IntProperty(default=0)
+    body_meta_raw_count: IntProperty(default=0)
+    body_meta_bs_count: IntProperty(default=0)
 
     control_mode: EnumProperty(
         name="Control Mode",
@@ -141,67 +214,105 @@ class RL_SceneProps(bpy.types.PropertyGroup):
     controls: CollectionProperty(type=RL_ControlItem)
 
 
-class RIGLOGIC_OT_inspect_dna(bpy.types.Operator):
-    bl_idname = "riglogic.inspect_dna"
-    bl_label = "Inspect DNA"
-    bl_description = "Read DNA header/descriptor metadata (read-only)"
+class RIGLOGIC_OT_inspect_head(bpy.types.Operator):
+    bl_idname = "riglogic.inspect_head"
+    bl_label = "Inspect Head DNA"
 
     def execute(self, context):
         props = context.scene.riglogic_props
-        path = bpy.path.abspath(props.dna_path)
+        path = bpy.path.abspath(props.head_dna_path)
         try:
             meta = dna_loader.extract_metadata(path)
+            _store_metadata(props, "head", meta)
+            _autofill_sibling(props, path, "body_dna_path", "body.dna")
         except Exception as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
-
-        props.meta_loaded = True
-        props.meta_name = str(meta["name"])
-        props.meta_format = str(meta["format"])
-        props.meta_translation_unit = str(meta["translation_unit"])
-        props.meta_rotation_unit = str(meta["rotation_unit"])
-        props.meta_coord_sys = str(meta["coordinate_system"])
-        props.meta_rot_seq = str(meta["rotation_sequence"])
-        props.meta_rot_sign = str(meta["rotation_sign"])
-        props.meta_winding = str(meta["face_winding"])
-        props.meta_lod_count = int(meta["lod_count"])
-        props.meta_joint_count = int(meta["joint_count"])
-        props.meta_mesh_count = int(meta["mesh_count"])
-        props.meta_gui_count = int(meta["gui_control_count"])
-        props.meta_raw_count = int(meta["raw_control_count"])
-        props.meta_bs_count = int(meta["blend_shape_channel_count"])
-        self.report({"INFO"}, f"DNA {meta['format']}: {meta['name']} ({meta['lod_count']} LODs)")
+        self.report({"INFO"}, f"Head DNA {meta['format']}: {meta['lod_count']} LODs, {meta['joint_count']} joints")
         return {"FINISHED"}
 
 
-class RIGLOGIC_OT_import_dna(bpy.types.Operator):
-    bl_idname = "riglogic.import_dna"
-    bl_label = "Import DNA"
-    bl_description = "Import DNA armature, meshes, UVs, normals, skin weights, and shape keys"
+class RIGLOGIC_OT_inspect_body(bpy.types.Operator):
+    bl_idname = "riglogic.inspect_body"
+    bl_label = "Inspect Body DNA"
+
+    def execute(self, context):
+        props = context.scene.riglogic_props
+        path = bpy.path.abspath(props.body_dna_path)
+        try:
+            meta = dna_loader.extract_metadata(path)
+            _store_metadata(props, "body", meta)
+            _autofill_sibling(props, path, "head_dna_path", "head.dna")
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"Body DNA {meta['format']}: {meta['lod_count']} LODs, {meta['joint_count']} joints")
+        return {"FINISHED"}
+
+
+class RIGLOGIC_OT_import_head(bpy.types.Operator):
+    bl_idname = "riglogic.import_head"
+    bl_label = "Import Head DNA"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         props = context.scene.riglogic_props
-        path = bpy.path.abspath(props.dna_path)
-        opts = mesh_builder.ImportOptions(
-            lod=props.import_lod,
-            import_armature=props.import_armature,
-            import_meshes=props.import_meshes,
-            import_uvs=props.import_uvs,
-            import_normals=props.import_normals,
-            import_skin_weights=props.import_skin_weights,
-            import_blend_shapes=props.import_blend_shapes,
-            bone_length=props.bone_length,
-        )
+        path = bpy.path.abspath(props.head_dna_path)
         try:
-            res = mesh_builder.import_dna_to_scene(context, path, opts)
+            res = mesh_builder.import_dna_to_scene(
+                context, path, _make_import_options(props, "head", props.head_lod)
+            )
         except Exception as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
+        self.report({"INFO"}, f"Imported Head LOD {res['lod']} ({res['format']}): {res['joint_count']} joints, {len(res['meshes'])} meshes")
+        return {"FINISHED"}
 
+
+class RIGLOGIC_OT_import_body(bpy.types.Operator):
+    bl_idname = "riglogic.import_body"
+    bl_label = "Import Body DNA"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        props = context.scene.riglogic_props
+        path = bpy.path.abspath(props.body_dna_path)
+        try:
+            res = mesh_builder.import_dna_to_scene(
+                context, path, _make_import_options(props, "body", props.body_lod)
+            )
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"Imported Body LOD {res['lod']} ({res['format']}): {res['joint_count']} joints, {len(res['meshes'])} meshes")
+        return {"FINISHED"}
+
+
+class RIGLOGIC_OT_import_both(bpy.types.Operator):
+    bl_idname = "riglogic.import_both"
+    bl_label = "Import Head + Body DNA"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        props = context.scene.riglogic_props
+        head_path = bpy.path.abspath(props.head_dna_path)
+        body_path = bpy.path.abspath(props.body_dna_path)
+        try:
+            res = mesh_builder.import_head_and_body(
+                context,
+                head_path,
+                body_path,
+                _make_import_options(props, "head", props.head_lod),
+                _make_import_options(props, "body", props.body_lod),
+                attach=props.attach_head_to_body,
+            )
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        attached = ", ".join(res["attached_bones"]) or "none"
         self.report(
             {"INFO"},
-            f"Imported LOD {res['lod']} ({res['format']}): {res['joint_count']} joints, {len(res['meshes'])} meshes",
+            f"Imported {res['collection']} (Head {len(res['head']['meshes'])}m, Body {len(res['body']['meshes'])}m, attached: {attached})",
         )
         return {"FINISHED"}
 
@@ -209,23 +320,20 @@ class RIGLOGIC_OT_import_dna(bpy.types.Operator):
 class RIGLOGIC_OT_load_session(bpy.types.Operator):
     bl_idname = "riglogic.load_session"
     bl_label = "Load RigLogic Session"
-    bl_description = "Initialize RigLogic runtime for the active armature"
 
     def execute(self, context):
         props = context.scene.riglogic_props
-        arm_obj = context.view_layer.objects.active
-        if arm_obj is None or arm_obj.type != "ARMATURE":
-            self.report({"ERROR"}, "Select an Armature object.")
+        arm_obj = riglogic_runtime.resolve_rig_armature(context)
+        if arm_obj is None:
+            self.report({"ERROR"}, "Select a RigLogic Armature or child mesh.")
             return {"CANCELLED"}
-        fallback_path = bpy.path.abspath(props.dna_path) if props.dna_path else None
         try:
-            dna_path = str(arm_obj.get("rl_dna_path", "")) or fallback_path
-            sess = riglogic_runtime.load_session(arm_obj, dna_path=dna_path)
+            sess = riglogic_runtime.load_session(arm_obj)
             _populate_control_items(props, sess)
         except Exception as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
-        self.report({"INFO"}, f"RigLogic ready for {arm_obj.name} (LOD {sess.lod})")
+        self.report({"INFO"}, f"RigLogic ready for {arm_obj.name} (LOD {sess.lod}, mode {_effective_mode(props, sess)})")
         return {"FINISHED"}
 
 
@@ -234,7 +342,7 @@ class RIGLOGIC_OT_unload_session(bpy.types.Operator):
     bl_label = "Unload RigLogic Session"
 
     def execute(self, context):
-        arm_obj = context.view_layer.objects.active
+        arm_obj = riglogic_runtime.resolve_rig_armature(context)
         if arm_obj is not None:
             riglogic_runtime.unload_session(arm_obj.name)
             context.scene.riglogic_props.controls.clear()
@@ -247,15 +355,15 @@ class RIGLOGIC_OT_evaluate(bpy.types.Operator):
 
     def execute(self, context):
         props = context.scene.riglogic_props
-        arm_obj = context.view_layer.objects.active
-        if arm_obj is None or arm_obj.type != "ARMATURE":
-            self.report({"ERROR"}, "Select an Armature object.")
+        arm_obj = riglogic_runtime.resolve_rig_armature(context)
+        if arm_obj is None:
+            self.report({"ERROR"}, "Select a RigLogic Armature or child mesh.")
             return {"CANCELLED"}
         sess = riglogic_runtime.get_session(arm_obj.name)
         if sess is None:
             self.report({"ERROR"}, "Load RigLogic session first.")
             return {"CANCELLED"}
-        stats = riglogic_runtime.evaluate(arm_obj, sess, props.control_mode)
+        stats = riglogic_runtime.evaluate(arm_obj, sess, _effective_mode(props, sess))
         self.report({"INFO"}, f"Updated {stats['bones']} bones, {stats['shape_keys']} shape keys")
         return {"FINISHED"}
 
@@ -266,23 +374,26 @@ class RIGLOGIC_OT_reset_controls(bpy.types.Operator):
 
     def execute(self, context):
         props = context.scene.riglogic_props
-        arm_obj = context.view_layer.objects.active
-        if arm_obj is None or arm_obj.type != "ARMATURE":
+        arm_obj = riglogic_runtime.resolve_rig_armature(context)
+        if arm_obj is None:
             return {"CANCELLED"}
         sess = riglogic_runtime.get_session(arm_obj.name)
         if sess is None:
             return {"CANCELLED"}
         riglogic_runtime.reset_controls(sess)
         _populate_control_items(props, sess)
-        riglogic_runtime.evaluate(arm_obj, sess, props.control_mode)
+        riglogic_runtime.evaluate(arm_obj, sess, _effective_mode(props, sess))
         return {"FINISHED"}
 
 
 CLASSES = (
     RL_ControlItem,
     RL_SceneProps,
-    RIGLOGIC_OT_inspect_dna,
-    RIGLOGIC_OT_import_dna,
+    RIGLOGIC_OT_inspect_head,
+    RIGLOGIC_OT_inspect_body,
+    RIGLOGIC_OT_import_head,
+    RIGLOGIC_OT_import_body,
+    RIGLOGIC_OT_import_both,
     RIGLOGIC_OT_load_session,
     RIGLOGIC_OT_unload_session,
     RIGLOGIC_OT_evaluate,
