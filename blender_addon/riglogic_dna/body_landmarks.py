@@ -116,7 +116,9 @@ def detect_body_landmarks(mesh_obj: bpy.types.Object, body_only_headless: bool =
 
     if body_only_headless:
         neck_z = max_z - 0.02 * H
-        neck_base = _safe_mean(V[zs >= neck_z - band], np.array([cx, head_top.y, neck_z]))
+        # Centre of the top boundary ring (the shoulder seam loop the head mesh sits on). Only the very
+        # top of the loop is used so the traps/cape do not pull the centre backwards.
+        neck_base = _safe_mean(V[zs >= max_z - 0.004 * H], np.array([cx, head_top.y, max_z]))
     else:
         # Find narrowest X-width slice in upper torso/neck region (0.74..0.90 of total height)
         best_w = float("inf")
@@ -133,7 +135,9 @@ def detect_body_landmarks(mesh_obj: bpy.types.Object, body_only_headless: bool =
         neck_pts = V[_slice_mask(zs, neck_z, band)]
         neck_base = _safe_mean(neck_pts, np.array([cx, 0.5 * (min_y + max_y), neck_z]))
 
-    body_h = max(neck_base.z - min_z, 1e-3)
+    # For a headless body keep the heuristics anchored to the pre-change reference height (neck_z), so
+    # only the returned neck_base landmark itself changes.
+    body_h = max(neck_z - min_z, 1e-3)
 
     # Estimate torso half-width from waist/lower-rib slice (0.58..0.68 of body_h)
     waist_pts = V[_slice_mask(zs, min_z + 0.63 * body_h, 0.03 * body_h)]

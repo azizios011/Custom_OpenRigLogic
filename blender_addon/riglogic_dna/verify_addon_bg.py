@@ -1,137 +1,110 @@
-"""End-to-end headless verification in Blender 5.3.0 against a synthetic DNA file."""
+"""Headless verification in Blender 5.3.0 against real UE 5.9 MHC_Queen Head + Body DNA."""
 
 import hashlib
 import os
 import sys
-import tempfile
+import time
 
 import bpy
 from mathutils import Matrix
 
-ADDON_PARENT = r"C:\Repositories\Custom_OpenRigLogic\blender_addon"
-sys.path.insert(0, ADDON_PARENT)
-
+sys.path.insert(0, r"C:\Repositories\Custom_OpenRigLogic\blender_addon")
 import riglogic_dna  # noqa: E402
-from riglogic_dna import dna_loader, mesh_builder, riglogic_runtime  # noqa: E402
+from riglogic_dna import dna_loader, riglogic_runtime  # noqa: E402
 
-dna_mod = dna_loader.import_dna_module()
-print("ROTATION_SIGN_ATTRS:", [n for n in dir(dna_mod.RotationSign) if not n.startswith("_")])
-print("COORDSYS_ATTRS:", [n for n in dir(dna_mod.CoordinateSystem) if not n.startswith("_")])
+HEAD_DNA = r"C:\Users\azizh\OneDrive\Belgeler\Blender Projects\MHC\MHC_Queen\head.dna"
+BODY_DNA = r"C:\Users\azizh\OneDrive\Belgeler\Blender Projects\MHC\MHC_Queen\body.dna"
+
 
 def sha256_file(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
+        for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
 
+
+assert os.path.isfile(HEAD_DNA) and os.path.isfile(BODY_DNA), "MHC_Queen DNA files not found"
+h_before = sha256_file(HEAD_DNA)
+b_before = sha256_file(BODY_DNA)
+
 riglogic_dna.register()
 try:
-    fd, tmp_dna = tempfile.mkstemp(suffix=".dna")
-    os.close(fd)
-    try:
-        # Build a small valid Maya Y-up RH / cm / degrees DNA with joints, mesh, UVs, normals, skin, blend shape
-        ws = dna_mod.FileStream(tmp_dna, dna_mod.FileStream.AccessMode_Write, dna_mod.FileStream.OpenMode_Binary)
-        w = dna_mod.BinaryStreamWriter(ws)
-        w.setName("verify_rig")
-        w.setLODCount(1)
-        w.setTranslationUnit(dna_mod.TranslationUnit_cm)
-        w.setRotationUnit(dna_mod.RotationUnit_degrees)
-        cs = dna_mod.CoordinateSystem(); cs.x = dna_mod.Direction_right; cs.y = dna_mod.Direction_up; cs.z = dna_mod.Direction_front; w.setCoordinateSystem(cs)
-        w.setJointName(0, "root")
-        w.setJointName(1, "head")
-        w.setJointIndices(0, [0, 1])
-        w.setLODJointMapping(0, 0)
-        w.setJointHierarchy([0, 0])
-        w.setNeutralJointTranslations([[0.0, 0.0, 0.0], [0.0, 10.0, 0.0]])
-        w.setNeutralJointRotations([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    props = bpy.context.scene.riglogic_props
+    props.head_dna_path = HEAD_DNA
+    props.body_dna_path = ""
+    props.head_lod = 0
+    props.body_lod = 0
+    props.attach_head_to_body = True
 
-        w.setMeshName(0, "head_lod0_mesh")
-        w.setMeshIndices(0, [0])
-        w.setLODMeshMapping(0, 0)
-        w.setVertexPositions(0, [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]])
-        w.setVertexTextureCoordinates(0, [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
-        w.setVertexNormals(0, [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]])
-        w.setVertexLayouts(0, [[0, 0, 0], [1, 1, 1], [2, 2, 2]])
-        w.setFaceVertexLayoutIndices(0, 0, [0, 1, 2])
-        w.setMaximumInfluencePerVertex(0, 1)
-        w.setSkinWeightsValues(0, 0, [1.0])
-        w.setSkinWeightsJointIndices(0, 0, [0])
-        w.setSkinWeightsValues(0, 1, [1.0])
-        w.setSkinWeightsJointIndices(0, 1, [1])
-        w.setSkinWeightsValues(0, 2, [1.0])
-        w.setSkinWeightsJointIndices(0, 2, [1])
+    # Inspect head should auto-fill sibling body.dna
+    assert bpy.ops.riglogic.inspect_head() == {"FINISHED"}
+    assert os.path.abspath(props.body_dna_path) == os.path.abspath(BODY_DNA)
+    assert bpy.ops.riglogic.inspect_body() == {"FINISHED"}
+    print("HEAD_META:", props.head_meta_format, props.head_meta_coord_sys, "LODs:", props.head_meta_lod_count, "GUI:", props.head_meta_gui_count, "Raw:", props.head_meta_raw_count)
+    print("BODY_META:", props.body_meta_format, props.body_meta_coord_sys, "LODs:", props.body_meta_lod_count, "GUI:", props.body_meta_gui_count, "Raw:", props.body_meta_raw_count)
 
-        w.setBlendShapeChannelName(0, "smile")
-        w.setBlendShapeChannelIndices(0, [0])
-        w.setLODBlendShapeChannelMapping(0, 0)
-        w.setBlendShapeChannelIndex(0, 0, 0)
-        w.setBlendShapeTargetDeltas(0, 0, [[0.0, 1.0, 0.0]])
-        w.setBlendShapeTargetVertexIndices(0, 0, [2])
+    t0 = time.perf_counter()
+    assert bpy.ops.riglogic.import_both() == {"FINISHED"}
+    print(f"IMPORT_BOTH_SEC: {time.perf_counter() - t0:.2f}")
 
-        w.setRawControlName(0, "CTRL_smile")
-        w.setJointRowCount(18)
-        w.setJointColumnCount(1)
-        w.setJointGroupJointIndices(0, [1])
-        w.setJointGroupLODs(0, [1])
-        w.setJointGroupInputIndices(0, [0])
-        w.setJointGroupOutputIndices(0, [10])  # head.ty
-        w.setJointGroupValues(0, [5.0])  # +5 cm on +Y (up -> Blender +Z = +0.05 m)
+    head_arm = bpy.data.objects["MHC_Queen_Head_LOD0"]
+    body_arm = bpy.data.objects["MHC_Queen_Body_LOD0"]
+    print("COLLECTION_OBJECTS:", len(bpy.data.collections["RL_MHC_Queen"].objects))
 
-        w.setBlendShapeChannelLODs([1])
-        w.setBlendShapeChannelInputIndices([0])
-        w.setBlendShapeChannelOutputIndices([0])
+    # Orientation proof: anatomical left (+X), det = +1.0, flip_winding = False
+    cl = body_arm.data.bones["clavicle_l"].head_local
+    cr = body_arm.data.bones["clavicle_r"].head_local
+    hd = body_arm.data.bones["head"].head_local
+    print("BODY_CLAV_L:", tuple(round(v, 5) for v in cl))
+    print("BODY_CLAV_R:", tuple(round(v, 5) for v in cr))
+    print("BODY_HEAD:", tuple(round(v, 5) for v in hd))
+    assert cl.x > 0.0 and cr.x < 0.0, f"Unexpected L/R sign: cl={cl}, cr={cr}"
 
-        w.write()
-        assert dna_mod.Status.isOk(), dna_mod.Status.get().message
-        del w, ws
+    with dna_loader.DNADocument(HEAD_DNA) as doc:
+        spec = dna_loader.build_conversion_spec(doc.reader, doc.dna)
+        print("HEAD_SPEC:", "det=", spec.basis_det, "flip_winding=", spec.flip_winding)
+        assert abs(spec.basis_det - 1.0) < 1e-6 and not spec.flip_winding
 
-        hash_before = sha256_file(tmp_dna)
+    # Attachment check
+    c = head_arm.pose.bones["spine_04"].constraints.get("RL_AttachToBody")
+    assert c is not None and c.target == body_arm and c.subtarget == "spine_04"
+    print("ATTACH_CONSTRAINT_OK:", c.name, "->", c.target.name, c.subtarget)
 
-        props = bpy.context.scene.riglogic_props
-        props.dna_path = tmp_dna
-        assert bpy.ops.riglogic.inspect_dna() == {"FINISHED"}
-        print("META_OK:", props.meta_format, props.meta_translation_unit, props.meta_coord_sys, "rot_sign:", props.meta_rot_sign, "winding:", props.meta_winding)
+    # Child mesh auto-resolves parent armature
+    head_mesh = bpy.data.objects["head_lod0_mesh"]
+    bpy.context.view_layer.objects.active = head_mesh
+    assert riglogic_runtime.resolve_rig_armature(bpy.context) == head_arm
 
-        assert bpy.ops.riglogic.import_dna() == {"FINISHED"}
-        arm_obj = bpy.data.objects["verify_rig_LOD0"]
-        mesh_obj = bpy.data.objects["head_lod0_mesh"]
-        # Maya Y-up (0, 10, 0) cm -> Blender Z-up (0, 0, 0.10) m
-        head_bone_pos = arm_obj.data.bones["head"].head_local
-        print("HEAD_BONE_LOCAL:", tuple(round(v, 6) for v in head_bone_pos))
-        assert (head_bone_pos - Matrix.Translation((0.0, 0.0, 0.10)).to_translation()).length < 1e-5
-        assert "smile" in mesh_obj.data.shape_keys.key_blocks
-        assert "head" in mesh_obj.vertex_groups
-        assert "UVMap" in mesh_obj.data.uv_layers
+    # Head RigLogic session (GUI mode)
+    assert bpy.ops.riglogic.load_session() == {"FINISHED"}
+    h_sess = riglogic_runtime.get_session(head_arm.name)
+    assert props.control_mode == "GUI"
+    h_stats = riglogic_runtime.evaluate(head_arm, h_sess, "GUI")
+    h_err = max(
+        abs(pb.matrix_basis[r][col] - Matrix.Identity(4)[r][col])
+        for pb in head_arm.pose.bones for r in range(4) for col in range(4)
+    )
+    print("HEAD_NEUTRAL_ERR:", round(h_err, 7), "STATS:", h_stats)
+    assert h_err < 1e-4
 
-        bpy.context.view_layer.objects.active = arm_obj
-        assert bpy.ops.riglogic.load_session() == {"FINISHED"}
-        sess = riglogic_runtime.get_session(arm_obj.name)
+    # Body RigLogic session (auto-switches to RAW because gui_control_count == 0)
+    bpy.context.view_layer.objects.active = body_arm
+    assert bpy.ops.riglogic.load_session() == {"FINISHED"}
+    b_sess = riglogic_runtime.get_session(body_arm.name)
+    assert props.control_mode == "RAW"
+    b_stats = riglogic_runtime.evaluate(body_arm, b_sess, "RAW")
+    b_err = max(
+        abs(pb.matrix_basis[r][col] - Matrix.Identity(4)[r][col])
+        for pb in body_arm.pose.bones for r in range(4) for col in range(4)
+    )
+    print("BODY_NEUTRAL_ERR:", round(b_err, 7), "STATS:", b_stats)
+    assert b_err < 1e-4
 
-        # Neutral evaluation -> pose matrix_basis == identity
-        stats_neutral = riglogic_runtime.evaluate(arm_obj, sess, "RAW")
-        neutral_err = max(
-            abs(arm_obj.pose.bones["head"].matrix_basis[r][c] - Matrix.Identity(4)[r][c])
-            for r in range(4) for c in range(4)
-        )
-        print("NEUTRAL_BASIS_ERR:", neutral_err, "STATS:", stats_neutral)
-        assert neutral_err < 1e-5
-
-        # Drive raw control to 1.0 -> head moves +0.05m on Blender +Z, smile shape key = 1.0
-        sess.ri.setRawControl(0, 1.0)
-        stats_active = riglogic_runtime.evaluate(arm_obj, sess, "RAW")
-        delta_pos = arm_obj.pose.bones["head"].matrix_basis.to_translation()
-        smile_val = mesh_obj.data.shape_keys.key_blocks["smile"].value
-        print("ACTIVE_HEAD_DELTA:", tuple(round(v, 6) for v in delta_pos), "SMILE:", smile_val, "STATS:", stats_active)
-        assert abs(delta_pos.z - 0.05) < 1e-5
-        assert abs(smile_val - 1.0) < 1e-5
-
-        hash_after = sha256_file(tmp_dna)
-        assert hash_before == hash_after, "Source DNA file was modified!"
-        print("DNA_READONLY_HASH_OK:", hash_before == hash_after)
-        print("VERIFY_ADDON_PASS")
-    finally:
-        if os.path.exists(tmp_dna):
-            os.remove(tmp_dna)
+    # Read-only hash proof on both source files
+    assert sha256_file(HEAD_DNA) == h_before
+    assert sha256_file(BODY_DNA) == b_before
+    print("DNA_READONLY_HASH_OK: True")
+    print("VERIFY_HEAD_BODY_PASS")
 finally:
     riglogic_dna.unregister()

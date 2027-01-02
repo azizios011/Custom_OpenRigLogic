@@ -204,20 +204,6 @@ class RL_SceneProps(bpy.types.PropertyGroup):
         max=20,
         description="Volume-preserving Taubin smoothing iterations after surface projection",
     )
-    surface_fit_strength: FloatProperty(
-        name="Surface Fit",
-        default=0.85,
-        min=0.0,
-        max=1.0,
-        description="Project RBF-aligned body onto bulky target mesh surface (0 = landmarks only)",
-    )
-    surface_fit_smooth_passes: IntProperty(
-        name="Smooth Passes",
-        default=4,
-        min=0,
-        max=20,
-        description="Volume-preserving Taubin smoothing iterations after surface projection",
-    )
 
     head_dna_path: StringProperty(name="Head DNA", subtype="FILE_PATH", description="Read-only path to head.dna")
     body_dna_path: StringProperty(name="Body DNA", subtype="FILE_PATH", description="Read-only path to body.dna")
@@ -683,7 +669,10 @@ class RIGLOGIC_OT_fit_dna_to_custom(bpy.types.Operator):
                 gap=0.35,
             )
             sf = res["surface_fit"]
-            props.ue_conform_last_status = f"Fitted: avg {sf['mean_after_m']*1000:.1f}mm (was {sf['mean_before_m']*1000:.1f}mm)"
+            props.ue_conform_last_status = (
+                f"Fitted: avg {sf['mean_after_m']*1000:.1f}mm, p99 {sf['p99_after_m']*1000:.0f}mm "
+                f"(was {sf['mean_before_m']*1000:.1f}mm)"
+            )
         except Exception as exc:
             props.ue_conform_last_status = f"Fit err: {exc}"
             self.report({"ERROR"}, str(exc))
